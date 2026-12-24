@@ -1,5 +1,13 @@
 import { clamp } from '../lib/format';
 import { GenreAnalyzer, IDLE_GENRE, type GenreInput, type GenreSnapshot } from './GenreAnalyzer';
+import {
+  IDLE_INSTRUMENTS,
+  INSTRUMENT_COUNT,
+  InstrumentAnalyzer,
+  estimateInstrumentLevels,
+  type InstrumentInput,
+  type InstrumentSnapshot,
+} from './InstrumentAnalyzer';
 
 export interface RhythmFeatures {
   source: 'loopback' | 'demo' | 'none';
@@ -14,6 +22,7 @@ export interface RhythmFeatures {
   bpm: number;
   spectrum: number[];
   genre: GenreSnapshot;
+  instruments: InstrumentSnapshot;
   updatedAt: number;
 }
 
@@ -32,6 +41,7 @@ export const IDLE_FEATURES: RhythmFeatures = {
   bpm: 0,
   spectrum: new Array(SPECTRUM_BARS).fill(0),
   genre: IDLE_GENRE,
+  instruments: IDLE_INSTRUMENTS,
   updatedAt: 0,
 };
 
@@ -128,6 +138,29 @@ export class RhythmEngine {
 
   private genreAnalyzer = new GenreAnalyzer();
   private genre: GenreSnapshot = IDLE_GENRE;
+  private instrumentAnalyzer = new InstrumentAnalyzer();
+  private instruments: InstrumentSnapshot = IDLE_INSTRUMENTS;
+  private instrumentRaw = new Array<number>(INSTRUMENT_COUNT).fill(0);
+  private instrumentInput: InstrumentInput = {
+    sub: 0.2,
+    lowMid: 0.27,
+    mid: 0.24,
+    presence: 0.17,
+    air: 0.12,
+    centroid: 0.56,
+    flatness: 0.36,
+    onset: 0.45,
+    dynamics: 0.32,
+    energy: 0,
+    beat: 0,
+    lowAttack: 0,
+    midAttack: 0,
+    highAttack: 0,
+    silent: true,
+  };
+  private prevInstrLow = 0;
+  private prevInstrMid = 0;
+  private prevInstrHigh = 0;
   private weightedBands = { sub: 0.2, lowMid: 0.27, mid: 0.24, presence: 0.17, air: 0.12 };
   private centroidNorm = 0.56;
   private flatnessNorm = 0.36;
@@ -282,6 +315,12 @@ export class RhythmEngine {
     this.energyHistory = [];
     this.genreAnalyzer.reset();
     this.genre = IDLE_GENRE;
+    this.instrumentAnalyzer.reset();
+    this.instruments = IDLE_INSTRUMENTS;
+    this.instrumentRaw.fill(0);
+    this.prevInstrLow = 0;
+    this.prevInstrMid = 0;
+    this.prevInstrHigh = 0;
     this.lowHistory = [];
     this.prevLowSignal = 0;
     this.lastBeatAt = 0;
@@ -443,6 +482,7 @@ export class RhythmEngine {
     }
 
     this._updateGenre(now, dt, fluxNorm);
+    this._updateInstruments(now, dt, bassRaw, lowMidRaw, midRaw, highRaw);
 
     const features = this.features;
     features.source = 'loopback';
@@ -457,6 +497,7 @@ export class RhythmEngine {
     features.bpm = Math.round(this.bpm);
     features.spectrum = this.spectrum;
     features.genre = this.genre;
+    features.instruments = this.instruments;
     features.updatedAt = now;
     return features;
   }
@@ -572,6 +613,49 @@ export class RhythmEngine {
     input.dt = dt;
     input.now = now;
     this.genre = this.genreAnalyzer.update(input);
+  }
+
+  /**
+   * Feeds real-time spectral descriptors and per-band transient attacks into
+   * the heuristic instrument estimator. Runs after _updateGenre so the weighted
+   * band shares and centroid/flatness descriptors are from the same frame.
+   */
+  private _updateInstruments(
+    now: number,
+    dt: number,
+    bassRaw: number,
+    lowMidRaw: number,
+    midRaw: number,
+    highRaw: number,
+  ): void {
+    const raw = this.instrumentRaw;
+    const midSignal = lowMidRaw * 0.35 + midRaw * 0.65;
+    if (!this.silent) {
+      const input = this.instrumentInput;
+      input.sub = this.weightedBands.sub;
+      input.lowMid = this.weightedBands.lowMid;
+      input.mid = this.weightedBands.mid;
+      input.presence = this.weightedBands.presence;
+      input.air = this.weightedBands.air;
+      input.centroid = this.centroidNorm;
+      input.flatness = this.flatnessNorm;
+      input.onset = this.onsetDensity;
+      input.dynamics = this.energyDynamics;
+      input.energy = this.energy;
+      input.beat = clamp(this.beat);
+      input.lowAttack = clamp(Math.max(0, bassRaw - this.prevInstrLow) * 5.5);
+      input.midAttack = clamp(Math.max(0, midSignal - this.prevInstrMid) * 5.0);
+      input.highAttack = clamp(Math.max(0, highRaw - this.prevInstrHigh) * 6.0);
+      input.silent = false;
+      estimateInstrumentLevels(input, raw);
+    } else {
+      raw.fill(0);
+    }
+    this.prevInstrLow = bassRaw;
+    this.prevInstrMid = midSignal;
+    this.prevInstrHigh = highRaw;
+    this.instruments = this.instrumentAnalyzer.update(raw, dt, now);
+    if (this.silent && this.instruments.topId === null) this.instruments = IDLE_INSTRUMENTS;
   }
 
   private _triggerBeat(now: number, signal: number, mean: number, std: number, fluxNorm: number): void {

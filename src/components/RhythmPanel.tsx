@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useRef, type CSSProperties } from 'react';
 import { Mic, Power } from 'lucide-react';
 import { GENRE_META, IDLE_GENRE, type GenreId } from '../audio/GenreAnalyzer';
+import { INSTRUMENTS } from '../audio/InstrumentAnalyzer';
 import { SPECTRUM_BARS, type AudioCaptureState } from '../audio/RhythmEngine';
 import { clamp } from '../lib/format';
 import { subscribeFrame } from '../lib/visualBus';
@@ -37,6 +38,10 @@ function RhythmPanelBase({ mode, isPlaying, audioState, audioMessage, onEnableAu
   const altNameRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const altValRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const altFillRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const instRowRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const instFillRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const instValRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const instTopRef = useRef<HTMLSpanElement | null>(null);
 
   useEffect(() => {
     const last = {
@@ -53,11 +58,16 @@ function RhythmPanelBase({ mode, isPlaying, audioState, audioMessage, onEnableAu
     };
     const barScale = new Float32Array(SPECTRUM_BARS).fill(-1);
     const barOpacity = new Float32Array(SPECTRUM_BARS).fill(-1);
+    const instScale = new Float32Array(INSTRUMENTS.length).fill(-1);
+    const instPct = new Int16Array(INSTRUMENTS.length).fill(-1);
+    const instActive = new Int8Array(INSTRUMENTS.length).fill(-1);
+    let instTopText = '\u0000';
 
     return subscribeFrame((features, now) => {
       // The audio features update at display refresh rate; the side panel only needs
       // ~35 Hz DOM updates and skips unchanged values entirely when settling to zero.
-      if (now - last.writeAt < FRAME_INTERVAL_MS) return;
+      // Paused/idle frames (active === false) are emitted once, so never throttle them.
+      if (features.active && now - last.writeAt < FRAME_INTERVAL_MS) return;
       last.writeAt = now;
 
       for (let i = 0; i < SPECTRUM_BARS; i++) {
@@ -98,6 +108,42 @@ function RhythmPanelBase({ mode, isPlaying, audioState, audioMessage, onEnableAu
       if (bpmRef.current && bpm !== last.bpm) {
         last.bpm = bpm;
         bpmRef.current.textContent = bpm > 0 ? String(bpm) : '--';
+      }
+
+      const instruments = features.instruments;
+      const instLevels = instruments.levels;
+      const topId = instruments.topId;
+      let topIndex = -1;
+      for (let i = 0; i < INSTRUMENTS.length; i++) {
+        const inst = INSTRUMENTS[i];
+        const level = clamp(instLevels[i] ?? 0);
+        const scale = level > 0.004 ? Math.max(0.03, level) : 0.015;
+        if (Math.abs(scale - instScale[i]) > 0.004) {
+          instScale[i] = scale;
+          const fillEl = instFillRefs.current[i];
+          if (fillEl) fillEl.style.transform = `scaleX(${scale.toFixed(3)})`;
+        }
+        const pct = Math.round(level * 100);
+        if (pct !== instPct[i]) {
+          instPct[i] = pct;
+          const valEl = instValRefs.current[i];
+          if (valEl) valEl.textContent = `${pct}%`;
+        }
+        const active = inst.id === topId;
+        if (active !== (instActive[i] === 1)) {
+          instActive[i] = active ? 1 : 0;
+          const rowEl = instRowRefs.current[i];
+          if (rowEl) rowEl.classList.toggle('is-active', active);
+        }
+        if (active) topIndex = i;
+      }
+      const topText =
+        topIndex >= 0
+          ? `${INSTRUMENTS[topIndex].zh} ${Math.max(1, Math.round(clamp(instLevels[topIndex] ?? 0) * 100))}%`
+          : '等待声音';
+      if (topText !== instTopText) {
+        instTopText = topText;
+        if (instTopRef.current) instTopRef.current.textContent = topText;
       }
 
       const g = features.genre || IDLE_GENRE;
@@ -237,12 +283,46 @@ function RhythmPanelBase({ mode, isPlaying, audioState, audioMessage, onEnableAu
         </div>
       </div>
 
+      <div
+        className="instrument-card"
+        title="根据实时频谱重心、频段能量、瞬态与动态特征在本地估算，非分轨识别，仅供氛围参考"
+      >
+        <div className="instrument-head">
+          <span className="mini-label genre-label">
+            实时乐器 <em>LIVE INSTRUMENTS</em>
+          </span>
+          <span className="instrument-top" ref={instTopRef}>等待声音</span>
+        </div>
+        <div className="instrument-grid" role="list" aria-label="实时乐器估算">
+          {INSTRUMENTS.map((inst, i) => (
+            <div
+              className="instrument-item"
+              key={inst.id}
+              role="listitem"
+              ref={(el) => { instRowRefs.current[i] = el; }}
+              style={{ '--inst-accent': inst.accent } as CSSProperties}
+              title={`${inst.zh} ${inst.en} · ${inst.hint}`}
+            >
+              <i className="instrument-dot" aria-hidden="true" />
+              <span className="instrument-name">{inst.zh}</span>
+              <span className="instrument-track">
+                <span
+                  className="instrument-fill"
+                  ref={(el) => { instFillRefs.current[i] = el; }}
+                />
+              </span>
+              <span className="instrument-pct" ref={(el) => { instValRefs.current[i] = el; }}>0%</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
       {isDemo ? (
-        <p className="rhythm-note">内置 118 BPM 模拟节拍与演示曲风，仅用于演示光效与界面切换，不读取真实音频。</p>
+        <p className="rhythm-note">内置 118 BPM 模拟节拍与演示曲风、乐器，仅用于演示光效与界面切换，不读取真实音频。</p>
       ) : captureLive ? (
         <p className="rhythm-note">
           <Mic size={12} />
-          {isPlaying ? '正在采集系统输出，实时声纹驱动四边光效与曲风估算。' : '播放暂停，光效自动收敛为呼吸律动。'}
+          {isPlaying ? '正在采集系统输出，实时声纹驱动四边光效、曲风与乐器估算。' : '播放暂停，光效自动收敛为呼吸律动。'}
         </p>
       ) : (
         <div className="audio-off">

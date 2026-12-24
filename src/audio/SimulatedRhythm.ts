@@ -1,6 +1,13 @@
 import { clamp } from '../lib/format';
 import type { SectionLabel } from '../types';
 import { IDLE_GENRE, type GenreSnapshot } from './GenreAnalyzer';
+import {
+  IDLE_INSTRUMENTS,
+  INSTRUMENT_COUNT,
+  INSTRUMENT_INDEX,
+  InstrumentAnalyzer,
+  type InstrumentSnapshot,
+} from './InstrumentAnalyzer';
 import { SPECTRUM_BARS, type RhythmFeatures } from './RhythmEngine';
 
 const DEMO_GENRE: GenreSnapshot = {
@@ -36,6 +43,10 @@ export class SimulatedRhythm {
   private moodScale = 0.84;
   private readonly spectrum: number[] = new Array<number>(SPECTRUM_BARS).fill(0);
   private readonly demoGenre: GenreSnapshot = { ...DEMO_GENRE, alternates: DEMO_GENRE.alternates };
+  private readonly instrumentAnalyzer = new InstrumentAnalyzer();
+  private readonly instrumentRaw = new Array<number>(INSTRUMENT_COUNT).fill(0);
+  private instruments: InstrumentSnapshot = IDLE_INSTRUMENTS;
+  private lastTickAt = 0;
   private readonly features: RhythmFeatures = {
     source: 'demo',
     active: true,
@@ -49,6 +60,7 @@ export class SimulatedRhythm {
     bpm: this.bpm,
     spectrum: this.spectrum,
     genre: IDLE_GENRE,
+    instruments: IDLE_INSTRUMENTS,
     updatedAt: 0,
   };
 
@@ -57,6 +69,10 @@ export class SimulatedRhythm {
     this.pausedAt = 0;
     this.paused = false;
     this.pausedTotal = 0;
+    this.lastTickAt = 0;
+    this.instrumentAnalyzer.reset(now);
+    this.instruments = IDLE_INSTRUMENTS;
+    this.features.instruments = IDLE_INSTRUMENTS;
   }
 
   setPaused(paused: boolean, now: number): void {
@@ -87,6 +103,9 @@ export class SimulatedRhythm {
       if (f.silent === false || f.energy !== 0) {
         this.spectrum.fill(0);
       }
+      this.lastTickAt = 0;
+      this.instrumentAnalyzer.reset(now);
+      this.instruments = IDLE_INSTRUMENTS;
       f.source = 'demo';
       f.active = true;
       f.silent = true;
@@ -98,10 +117,13 @@ export class SimulatedRhythm {
       f.beat = 0;
       f.bpm = this.bpm;
       f.genre = IDLE_GENRE;
+      f.instruments = IDLE_INSTRUMENTS;
       f.updatedAt = now;
       return f;
     }
 
+    const dt = this.lastTickAt ? clamp((now - this.lastTickAt) / 1000, 0.008, 0.085) : 1 / 60;
+    this.lastTickAt = now;
     const t = this._elapsed(now);
     const beats = (t * this.bpm) / 60;
     const beatPhase = beats % 1;
@@ -142,6 +164,28 @@ export class SimulatedRhythm {
       }
     }
 
+    const raw = this.instrumentRaw;
+    const phrase = 0.5 + 0.5 * Math.sin(t * 0.47 + 0.6);
+    const sway = 0.5 + 0.5 * Math.sin(t * 1.15 + 1.2);
+    // Slightly longer envelopes than the visual pulse so the instrument card can
+    // clearly show kick/snare/hi-hat trade the spotlight between beats.
+    const kickInst = Math.exp(-beatPhase * 3.4) * (downbeat ? 1 : 0.78);
+    const snareInst = beatIndex % 4 === 2 ? Math.exp(-beatPhase * 4.6) : 0;
+    const hatInst = Math.exp(-hatPhase * 5.2) * (Math.floor(beats * 2) % 2 === 0 ? 0.85 : 0.62);
+    raw[INSTRUMENT_INDEX.kick] = clamp((0.16 + 0.72 * kickInst + 0.05 * Math.sin(t * 2.2)) * (0.92 + mood * 0.08));
+    raw[INSTRUMENT_INDEX.snare] = clamp(0.08 + 0.8 * snareInst + 0.04 * sway);
+    raw[INSTRUMENT_INDEX.hihat] = clamp(0.1 + 0.72 * hatInst);
+    raw[INSTRUMENT_INDEX.bass] = clamp(
+      0.26 + 0.32 * kick + 0.14 * Math.sin(t * 1.05 + 0.8) + 0.06 * (mood - 0.6),
+    );
+    raw[INSTRUMENT_INDEX.piano] = clamp(0.12 + 0.26 * phrase + 0.1 * (1 - sway));
+    raw[INSTRUMENT_INDEX.guitar] = clamp(0.12 + 0.26 * sway + 0.1 * snare + 0.07 * Math.sin(t * 2.9));
+    raw[INSTRUMENT_INDEX.synth] = clamp(
+      0.24 + 0.18 * (mood - 0.55) + 0.1 * Math.sin(t * 0.85 + 0.4),
+    );
+    raw[INSTRUMENT_INDEX.vocal] = clamp(0.08 + 0.26 * phrase + 0.18 * (mood - 0.72));
+    this.instruments = this.instrumentAnalyzer.update(raw, dt, now);
+
     this.demoGenre.updatedAt = now;
     f.source = 'demo';
     f.active = true;
@@ -155,6 +199,7 @@ export class SimulatedRhythm {
     f.bpm = this.bpm;
     f.spectrum = spectrum;
     f.genre = this.demoGenre;
+    f.instruments = this.instruments;
     f.updatedAt = now;
     return f;
   }
