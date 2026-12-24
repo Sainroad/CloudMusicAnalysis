@@ -78,6 +78,181 @@ describe('InstrumentAnalyzer', () => {
     expect(id).toBe('bass');
   });
 
+  it('favours piano over bass for a soft piano passage with low-mid fundamentals', () => {
+    const { id, levels } = topInstrument({
+      sub: 0.22,
+      lowMid: 0.29,
+      mid: 0.36,
+      presence: 0.11,
+      air: 0.02,
+      centroid: 0.5,
+      flatness: 0.28,
+      onset: 0.42,
+      dynamics: 0.38,
+      energy: 0.55,
+      beat: 0.35,
+      lowAttack: 0.32,
+      midAttack: 0.22,
+      highAttack: 0.03,
+    });
+    expect(id).toBe('piano');
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.bass] + 0.15);
+  });
+
+  it('favours piano for a brighter piano passage without mistaking attacks for drums', () => {
+    const { id, levels } = topInstrument({
+      sub: 0.14,
+      lowMid: 0.24,
+      mid: 0.33,
+      presence: 0.2,
+      air: 0.09,
+      centroid: 0.64,
+      flatness: 0.3,
+      onset: 0.5,
+      dynamics: 0.4,
+      energy: 0.6,
+      beat: 0.4,
+      lowAttack: 0.22,
+      midAttack: 0.34,
+      highAttack: 0.08,
+    });
+    expect(id).toBe('piano');
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.bass]);
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.kick]);
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.snare]);
+  });
+
+  it('favours piano on a darker low-register piano passage with weak highs', () => {
+    const { id, levels } = topInstrument({
+      sub: 0.26,
+      lowMid: 0.31,
+      mid: 0.27,
+      presence: 0.07,
+      air: 0.01,
+      centroid: 0.45,
+      flatness: 0.35,
+      onset: 0.4,
+      dynamics: 0.35,
+      energy: 0.5,
+      beat: 0.3,
+      lowAttack: 0.4,
+      midAttack: 0.1,
+      highAttack: 0.02,
+    });
+    expect(id).toBe('piano');
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.bass]);
+  });
+
+  it('keeps piano on top and snare low for a drumless piano/vocal ballad', () => {
+    const { id, levels } = topInstrument({
+      sub: 0.24,
+      lowMid: 0.3,
+      mid: 0.31,
+      presence: 0.13,
+      air: 0.05,
+      centroid: 0.5,
+      flatness: 0.62,
+      onset: 0.38,
+      dynamics: 0.32,
+      energy: 0.55,
+      beat: 0.38,
+      lowAttack: 0.22,
+      midAttack: 0.18,
+      highAttack: 0.08,
+    });
+    expect(id).toBe('piano');
+    expect(levels[INSTRUMENT_INDEX.snare]).toBeLessThan(levels[INSTRUMENT_INDEX.piano] - 0.25);
+    expect(levels[INSTRUMENT_INDEX.kick]).toBeLessThan(levels[INSTRUMENT_INDEX.piano]);
+    expect(levels[INSTRUMENT_INDEX.synth]).toBeLessThan(levels[INSTRUMENT_INDEX.piano]);
+  });
+
+  it('keeps piano above snare and pad in a brighter piano + vocal + pad mix', () => {
+    const { id, levels } = topInstrument({
+      sub: 0.2,
+      lowMid: 0.28,
+      mid: 0.32,
+      presence: 0.16,
+      air: 0.07,
+      centroid: 0.56,
+      flatness: 0.68,
+      onset: 0.4,
+      dynamics: 0.3,
+      energy: 0.6,
+      beat: 0.35,
+      lowAttack: 0.18,
+      midAttack: 0.2,
+      highAttack: 0.12,
+    });
+    expect(id).toBe('piano');
+    expect(levels[INSTRUMENT_INDEX.snare]).toBeLessThan(levels[INSTRUMENT_INDEX.piano]);
+    expect(levels[INSTRUMENT_INDEX.synth]).toBeLessThan(levels[INSTRUMENT_INDEX.piano]);
+  });
+
+  it('suppresses piano in a bright synth-led club mix', () => {
+    const { id, levels } = topInstrument({
+      sub: 0.24,
+      lowMid: 0.26,
+      mid: 0.16,
+      presence: 0.2,
+      air: 0.16,
+      centroid: 0.7,
+      flatness: 0.45,
+      onset: 0.55,
+      dynamics: 0.3,
+      energy: 0.75,
+      beat: 0.75,
+      lowAttack: 0.5,
+      midAttack: 0.25,
+      highAttack: 0.35,
+    });
+    expect(id).not.toBe('piano');
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeLessThan(0.1);
+    expect(levels[INSTRUMENT_INDEX.synth]).toBeGreaterThan(0.35);
+  });
+
+  it('keeps a warm piano ballad clearly piano-led with low drum levels', () => {
+    const { id, levels } = topInstrument({
+      sub: 0.23,
+      lowMid: 0.29,
+      mid: 0.3,
+      presence: 0.1,
+      air: 0.08,
+      centroid: 0.5,
+      flatness: 0.5,
+      onset: 0.4,
+      dynamics: 0.32,
+      energy: 0.55,
+      beat: 0.4,
+      lowAttack: 0.25,
+      midAttack: 0.2,
+      highAttack: 0.1,
+    });
+    expect(id).toBe('piano');
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.kick] + 0.15);
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.snare] + 0.2);
+    expect(levels[INSTRUMENT_INDEX.piano]).toBeGreaterThan(levels[INSTRUMENT_INDEX.synth] + 0.2);
+  });
+
+  it('still favours snare on a genuine broadband percussive hit', () => {
+    const { id } = topInstrument({
+      sub: 0.12,
+      lowMid: 0.2,
+      mid: 0.3,
+      presence: 0.25,
+      air: 0.15,
+      centroid: 0.66,
+      flatness: 0.55,
+      onset: 0.72,
+      dynamics: 0.3,
+      energy: 0.7,
+      beat: 0.6,
+      lowAttack: 0.25,
+      midAttack: 0.7,
+      highAttack: 0.58,
+    });
+    expect(id).toBe('snare');
+  });
+
   it('favours hi-hat on bright high-frequency transients', () => {
     const { id } = topInstrument({
       sub: 0.04,
