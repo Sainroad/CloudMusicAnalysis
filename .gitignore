@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+release.zip
+*.log
+.DS_Store
+.vite/
+coverage/
+.screenshots/
+.trae-html-share-packages/
+.trae/
