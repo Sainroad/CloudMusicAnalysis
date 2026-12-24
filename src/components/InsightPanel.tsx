@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   AudioLines,
   Check,
@@ -62,7 +63,7 @@ function ConfidenceRing({ value }: { value: number }) {
   );
 }
 
-export function InsightPanel({ analysis, loading, error, isDemo, onRetry, onOpenMatch }: InsightPanelProps) {
+function InsightPanelBase({ analysis, loading, error, isDemo, onRetry, onOpenMatch }: InsightPanelProps) {
   if (!analysis) {
     return (
       <section className="insight-section">
@@ -191,3 +192,5 @@ export function InsightPanel({ analysis, loading, error, isDemo, onRetry, onOpen
     </section>
   );
 }
+
+export const InsightPanel = memo(InsightPanelBase);

@@ -168,6 +168,27 @@ const PROFILES: Record<GenreId, GenreProfile> = {
   },
 };
 
+interface ProfileVector {
+  targets: number[];
+  tolerances: number[];
+  weights: number[];
+  totalWeight: number;
+  tempo: GenreProfile['tempo'];
+}
+
+// Flatten the per-dimension data once so the hot per-frame classifier only walks
+// numeric arrays instead of doing string-keyed lookups through three objects.
+const PROFILE_VECTORS = {} as Record<GenreId, ProfileVector>;
+for (const id of GENRE_ORDER) {
+  const profile = PROFILES[id];
+  const targets = DIMS.map((key) => profile.targets[key]);
+  const tolerances = DIMS.map((key) => DIM_TOLERANCE[key]);
+  const weights = DIMS.map((key) => DIM_WEIGHTS[key]);
+  let totalWeight = 0;
+  for (let i = 0; i < weights.length; i++) totalWeight += weights[i];
+  PROFILE_VECTORS[id] = { targets, tolerances, weights, totalWeight, tempo: profile.tempo };
+}
+
 const SOFTMAX_TEMP = 0.045;
 
 function tempoFit(bpm: number, tempo: GenreProfile['tempo']): number | null {
@@ -181,24 +202,6 @@ function tempoFit(bpm: number, tempo: GenreProfile['tempo']): number | null {
   return 1 - 0.45 * d * d;
 }
 
-function profileScore(input: GenreInput, profile: GenreProfile): number {
-  let dimSum = 0;
-  let dimWeight = 0;
-  for (const key of DIMS) {
-    const value = clamp(input[key]);
-    const diff = (value - profile.targets[key]) / DIM_TOLERANCE[key];
-    const fit = Math.exp(-0.5 * diff * diff);
-    const weight = DIM_WEIGHTS[key];
-    dimSum += fit * weight;
-    dimWeight += weight;
-  }
-  const dimScore = dimWeight > 0 ? dimSum / dimWeight : 0;
-  const tempo = tempoFit(input.bpm, profile.tempo);
-  if (tempo === null) return dimScore;
-  const w = profile.tempo.weight;
-  return dimScore * (1 - w) + tempo * w;
-}
-
 export interface GenreProbabilities {
   scores: Record<GenreId, number>;
   probs: Record<GenreId, number>;
@@ -206,10 +209,31 @@ export interface GenreProbabilities {
 
 /** Pure per-frame genre scoring; exposed for diagnostics and tests. */
 export function classifyGenreFeatures(input: GenreInput): GenreProbabilities {
+  const values = new Array<number>(DIMS.length);
+  for (let i = 0; i < DIMS.length; i++) values[i] = clamp(input[DIMS[i]]);
+  const bpm = input.bpm;
+
   const scores = {} as Record<GenreId, number>;
   let maxScore = -Infinity;
-  for (const id of GENRE_ORDER) {
-    const score = profileScore(input, PROFILES[id]);
+  for (let g = 0; g < GENRE_ORDER.length; g++) {
+    const id = GENRE_ORDER[g];
+    const profile = PROFILE_VECTORS[id];
+    const targets = profile.targets;
+    const tolerances = profile.tolerances;
+    const weights = profile.weights;
+    let dimSum = 0;
+    for (let d = 0; d < values.length; d++) {
+      const diff = (values[d] - targets[d]) / tolerances[d];
+      const fit = Math.exp(-0.5 * diff * diff);
+      dimSum += fit * weights[d];
+    }
+    const dimScore = profile.totalWeight > 0 ? dimSum / profile.totalWeight : 0;
+    const tempo = tempoFit(bpm, profile.tempo);
+    let score = dimScore;
+    if (tempo !== null) {
+      const w = profile.tempo.weight;
+      score = dimScore * (1 - w) + tempo * w;
+    }
     scores[id] = score;
     if (score > maxScore) maxScore = score;
   }

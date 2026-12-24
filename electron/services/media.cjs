@@ -115,11 +115,13 @@ class MediaService {
     this.watchdog = null;
     this.lastSnapshotKey = '';
     this.lastHelperError = null;
+    this.sessionHealth = new Map();
     this.neteaseFallback = new NetEaseFallback({ localAppData: options.localAppData || process.env.LOCALAPPDATA || '' });
   }
 
   start() {
     this.stopping = false;
+    this.neteaseFallback.start();
     this._spawn();
     this.watchdog = setInterval(() => this._checkWatchdog(), 4000);
     if (this.watchdog.unref) this.watchdog.unref();
@@ -127,6 +129,7 @@ class MediaService {
 
   stop() {
     this.stopping = true;
+    this.neteaseFallback.stop();
     if (this.watchdog) clearInterval(this.watchdog);
     if (this.restartTimer) clearTimeout(this.restartTimer);
     if (this.child) {
@@ -231,7 +234,10 @@ class MediaService {
     const baseSessions = rawSessions.map(normalizeSession).filter(Boolean);
     if (baseSessions.length === 0) this.neteaseFallback.reset();
     const sessions = baseSessions.map((session) => this.neteaseFallback.enrich(session, payload.timestamp || Date.now()));
-    const selected = selectSession(sessions, this.currentSessionId);
+    const healthNow = Date.now();
+    this._trackSessionHealth(sessions, healthNow);
+    const selectable = sessions.filter((session) => !this._isPhantomSession(session, healthNow));
+    const selected = selectSession(selectable, this.currentSessionId);
     this.currentSessionId = selected ? selected.sessionId : null;
     const media = buildMedia(selected);
     const snapshot = {
@@ -255,6 +261,53 @@ class MediaService {
     };
     this.lastHelperError = null;
     this.onUpdate(snapshot);
+  }
+
+  _trackSessionHealth(sessions, now) {
+    const seen = new Set();
+    for (const session of sessions) {
+      seen.add(session.sessionId);
+      const pos = Math.max(0, Number(session.positionMs) || 0);
+      let health = this.sessionHealth.get(session.sessionId);
+      if (!health) {
+        this.sessionHealth.set(session.sessionId, {
+          firstSeenAt: now,
+          lastAdvanceAt: now,
+          lastPos: pos,
+          lastStatus: session.status,
+          lastSeenAt: now,
+        });
+        continue;
+      }
+      health.lastSeenAt = now;
+      if (session.status === 'playing') {
+        const moved = Math.abs(pos - health.lastPos) >= 250;
+        if (health.lastStatus !== 'playing' || moved) health.lastAdvanceAt = now;
+      } else {
+        health.lastAdvanceAt = now;
+      }
+      health.lastPos = pos;
+      health.lastStatus = session.status;
+    }
+    for (const id of [...this.sessionHealth.keys()]) {
+      if (!seen.has(id)) this.sessionHealth.delete(id);
+    }
+  }
+
+  /**
+   * Browsers can expose a stale media session from a normal tab (for example an
+   * Edge login page titled "用户登录") that keeps reporting status=playing with
+   * a frozen timeline. Real playback with a timeline always advances, so a
+   * browser session whose position has not moved for a few seconds is ignored.
+   */
+  _isPhantomSession(session, now) {
+    if (!session || session.status !== 'playing') return false;
+    const appId = String(session.sourceAppId || '');
+    if (!/msedge|microsoftedge|edge\.exe|chrome|chromium|firefox|brave|opera|vivaldi/i.test(appId)) return false;
+    if (!session.hasTimeline || !(Number(session.durationMs) > 5000)) return false;
+    const health = this.sessionHealth.get(session.sessionId);
+    if (!health) return false;
+    return now - health.firstSeenAt >= 2600 && now - health.lastAdvanceAt >= 2600;
   }
 
   _emitError(message) {

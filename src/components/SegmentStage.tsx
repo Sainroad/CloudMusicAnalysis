@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { RefreshCw, TriangleAlert } from 'lucide-react';
 import {
   clamp,
@@ -21,6 +22,7 @@ interface SegmentStageProps {
   isDemo: boolean;
   trackTitle: string;
   onRetry: () => void;
+  onSeek?: (targetMs: number) => void;
 }
 
 function pad2(value: number): string {
@@ -39,29 +41,146 @@ function Timeline({
   currentSection,
   positionMs,
   durationMs,
+  onSeek,
 }: {
   analysis: AnalysisResult;
   currentSection: Section | null;
   positionMs: number;
   durationMs: number;
+  onSeek?: (targetMs: number) => void;
 }) {
   const total = Math.max(1, durationMs);
-  const progress = clamp(positionMs / total) * 100;
+  const interactive = Boolean(onSeek);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const rafRef = useRef<number | null>(null);
+  const pendingRef = useRef<number | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const [scrubMs, setScrubMs] = useState<number | null>(null);
+  const displayMs = scrubMs ?? positionMs;
+  const progress = clamp(displayMs / total) * 100;
   const sections = analysis.sections;
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const msFromPointer = (event: PointerEvent<HTMLDivElement>): number | null => {
+    const rect = trackRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return null;
+    const ratio = clamp((event.clientX - rect.left) / rect.width);
+    return Math.round(ratio * total);
+  };
+
+  const commitSeek = (targetMs: number) => {
+    if (!onSeek) return;
+    pendingRef.current = targetMs;
+    if (rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      const pending = pendingRef.current;
+      pendingRef.current = null;
+      if (pending !== null) onSeek(pending);
+    });
+  };
+
+  const flushSeek = (targetMs: number) => {
+    if (!onSeek) return;
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    pendingRef.current = null;
+    onSeek(targetMs);
+  };
+
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (!onSeek || event.button !== 0) return;
+    const target = msFromPointer(event);
+    if (target === null) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDragging(true);
+    setScrubMs(target);
+    commitSeek(target);
+  };
+
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    const target = msFromPointer(event);
+    if (target === null) return;
+    setScrubMs(target);
+    commitSeek(target);
+  };
+
+  const finishDrag = (event: PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    const target = msFromPointer(event);
+    if (target !== null) {
+      setScrubMs(target);
+      flushSeek(target);
+    }
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setDragging(false);
+    setScrubMs(null);
+  };
+
+  const cancelDrag = (event: PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    setDragging(false);
+    setScrubMs(null);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!onSeek) return;
+    const step = event.shiftKey ? 10000 : 5000;
+    let target: number | null = null;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') target = displayMs - step;
+    else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') target = displayMs + step;
+    else if (event.key === 'Home') target = 0;
+    else if (event.key === 'End') target = total;
+    if (target === null) return;
+    event.preventDefault();
+    flushSeek(clamp(target, 0, total));
+  };
+
   return (
     <div className="timeline" aria-label="全曲段落时间轴">
       <div className="timeline-head">
         <span className="timeline-caption">全曲结构</span>
         <span className="timeline-count">
-          {sections.length} 个段落 · {formatTime(positionMs)} / {formatTime(durationMs)}
+          {sections.length} 个段落 · {formatTime(displayMs)} / {formatTime(durationMs)}
         </span>
       </div>
-      <div className="timeline-track" role="list">
+      <div
+        ref={trackRef}
+        className={`timeline-track${interactive ? ' is-interactive' : ''}${dragging ? ' is-scrubbing' : ''}`}
+        role={interactive ? 'slider' : 'list'}
+        tabIndex={interactive ? 0 : undefined}
+        aria-orientation={interactive ? 'horizontal' : undefined}
+        aria-valuemin={interactive ? 0 : undefined}
+        aria-valuemax={interactive ? durationMs : undefined}
+        aria-valuenow={interactive ? Math.round(displayMs) : undefined}
+        aria-valuetext={interactive ? formatTime(displayMs) : undefined}
+        aria-label={interactive ? '全曲进度，可点击拖动或使用方向键跳转' : undefined}
+        title={interactive ? '点击或拖动时间轴跳转播放位置' : undefined}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishDrag}
+        onPointerCancel={cancelDrag}
+        onKeyDown={handleKeyDown}
+      >
         {sections.map((s) => {
           const meta = SECTION_META[s.label] ?? SECTION_META.verse;
           const widthPct = ((s.endMs - s.startMs) / total) * 100;
           const isCurrent = currentSection?.id === s.id;
-          const isPast = s.endMs <= positionMs;
+          const isPast = s.endMs <= displayMs;
           const shortName = s.label === 'verse' || s.label === 'chorus' || s.label === 'prechorus' ? `${meta.zh}${s.occurrence}` : meta.zh;
           return (
             <div
@@ -89,6 +208,11 @@ function Timeline({
         <div className="tl-playhead" style={{ left: `${progress}%` }} aria-hidden="true">
           <i />
         </div>
+        {interactive && scrubMs !== null && (
+          <span className="tl-scrub-tip" style={{ left: `${clamp(progress, 6, 94)}%` }} aria-hidden="true">
+            {formatTime(scrubMs)}
+          </span>
+        )}
       </div>
       <div className="timeline-ticks" aria-hidden="true">
         {[0, 0.25, 0.5, 0.75, 1].map((t) => (
@@ -138,6 +262,7 @@ export function SegmentStage({
   isDemo,
   trackTitle,
   onRetry,
+  onSeek,
 }: SegmentStageProps) {
   if (!analysis) {
     if (error) {
@@ -247,7 +372,7 @@ export function SegmentStage({
         )}
       </div>
 
-      <Timeline analysis={analysis} currentSection={section} positionMs={pos} durationMs={safeDuration} />
+      <Timeline analysis={analysis} currentSection={section} positionMs={pos} durationMs={safeDuration} onSeek={onSeek} />
 
       <div className={`lyric-panel ${currentLyric ? 'has-line' : 'is-instrumental'}`}>
         <div className="lyric-label">

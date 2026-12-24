@@ -87,7 +87,7 @@ export function NowPlaying({
         ) : (
           <div
             className="live-sync-row"
-            title={media.via === 'window' ? '未检测到系统 SMTC 会话，已通过网易云窗口标题与音频回环识别；拖动播放进度后可能需要重新匹配' : undefined}
+            title={media.via === 'window' ? '未检测到系统 SMTC 会话，已通过网易云窗口标题、播放队列与本地播放日志同步进度' : undefined}
           >
             <Waves size={14} />
             <span>

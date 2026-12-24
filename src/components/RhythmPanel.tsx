@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { Mic, Power } from 'lucide-react';
 import { GENRE_META, IDLE_GENRE, type GenreId } from '../audio/GenreAnalyzer';
 import { SPECTRUM_BARS, type AudioCaptureState } from '../audio/RhythmEngine';
@@ -19,7 +19,9 @@ const BAND_ROWS = [
   { key: 'high', label: '高频', freq: '2.2k–9.5k' },
 ] as const;
 
-export function RhythmPanel({ mode, isPlaying, audioState, audioMessage, onEnableAudio }: RhythmPanelProps) {
+const FRAME_INTERVAL_MS = 28;
+
+function RhythmPanelBase({ mode, isPlaying, audioState, audioMessage, onEnableAudio }: RhythmPanelProps) {
   const barRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const bassFill = useRef<HTMLSpanElement | null>(null);
   const midFill = useRef<HTMLSpanElement | null>(null);
@@ -37,14 +39,41 @@ export function RhythmPanel({ mode, isPlaying, audioState, audioMessage, onEnabl
   const altFillRefs = useRef<Array<HTMLSpanElement | null>>([]);
 
   useEffect(() => {
-    const last = { bass: -1, mid: -1, high: -1, bpm: -1 };
-    return subscribeFrame((features) => {
+    const last = {
+      bass: -1,
+      mid: -1,
+      high: -1,
+      bpm: -1,
+      id: '',
+      conf: -1,
+      alts: ['', ''],
+      accentId: '',
+      ready: null as boolean | null,
+      writeAt: -Infinity,
+    };
+    const barScale = new Float32Array(SPECTRUM_BARS).fill(-1);
+    const barOpacity = new Float32Array(SPECTRUM_BARS).fill(-1);
+
+    return subscribeFrame((features, now) => {
+      // The audio features update at display refresh rate; the side panel only needs
+      // ~35 Hz DOM updates and skips unchanged values entirely when settling to zero.
+      if (now - last.writeAt < FRAME_INTERVAL_MS) return;
+      last.writeAt = now;
+
       for (let i = 0; i < SPECTRUM_BARS; i++) {
         const el = barRefs.current[i];
         if (!el) continue;
         const v = clamp(features.spectrum[i] ?? 0);
-        el.style.transform = `scaleY(${(0.06 + v * 0.94).toFixed(3)})`;
-        el.style.opacity = (0.35 + v * 0.65).toFixed(2);
+        const scale = 0.06 + v * 0.94;
+        if (Math.abs(scale - barScale[i]) > 0.002) {
+          barScale[i] = scale;
+          el.style.transform = `scaleY(${scale.toFixed(3)})`;
+        }
+        const opacity = 0.35 + v * 0.65;
+        if (Math.abs(opacity - barOpacity[i]) > 0.004) {
+          barOpacity[i] = opacity;
+          el.style.opacity = opacity.toFixed(2);
+        }
       }
 
       const setMeter = (
@@ -70,17 +99,17 @@ export function RhythmPanel({ mode, isPlaying, audioState, audioMessage, onEnabl
         last.bpm = bpm;
         bpmRef.current.textContent = bpm > 0 ? String(bpm) : '--';
       }
-    });
-  }, []);
 
-  useEffect(() => {
-    const last = { id: '', conf: -1, alts: ['', ''] };
-    return subscribeFrame((features) => {
       const g = features.genre || IDLE_GENRE;
       const card = genreCardRef.current;
       const ready = g.id !== 'unknown';
-      if (card) {
+      if (card && last.ready !== ready) {
+        last.ready = ready;
         card.classList.toggle('is-idle', !ready);
+      }
+      const accentId = ready ? g.id : '';
+      if (card && last.accentId !== accentId) {
+        last.accentId = accentId;
         const accent = ready ? GENRE_META[g.id as GenreId]?.accent : '';
         if (accent) card.style.setProperty('--genre-accent', accent);
       }
@@ -233,3 +262,5 @@ export function RhythmPanel({ mode, isPlaying, audioState, audioMessage, onEnabl
     </section>
   );
 }
+
+export const RhythmPanel = memo(RhythmPanelBase);

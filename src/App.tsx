@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { EdgeLightRenderer } from './audio/EdgeLightRenderer';
-import { IDLE_GENRE } from './audio/GenreAnalyzer';
 import { IDLE_FEATURES, RhythmEngine, type AudioCaptureState, type RhythmFeatures } from './audio/RhythmEngine';
 import { SimulatedRhythm } from './audio/SimulatedRhythm';
 import { EmptyState } from './components/EmptyState';
@@ -20,7 +19,6 @@ import { emitFrame } from './lib/visualBus';
 import type { AITestResult, AnalysisResult, AppSettings, LightStyle, MediaSnapshot } from './types';
 
 const DEMO_MEDIA = buildDemoMedia();
-const ZERO_SPECTRUM = new Array<number>(24).fill(0);
 const DEMO_START_OFFSET_MS = 60;
 
 interface ToastState {
@@ -523,43 +521,95 @@ export default function App() {
   /* ---------------- main 60 fps visual loop ---------------- */
   useEffect(() => {
     let raf = 0;
+    let lastEmitActive: boolean | null = null;
+    let motionAt = -Infinity;
+    let lastLightAt = -Infinity;
+    const lastMotion = { beat: -1, energy: -1, halo: -1 };
+    type MotionEls = {
+      halo: HTMLElement | null;
+      innerGlow: HTMLElement | null;
+      shellGlow: HTMLElement | null;
+      coverGlow: HTMLElement | null;
+      coverFrame: HTMLElement | null;
+      heroDot: HTMLElement | null;
+      sourceDot: HTMLElement | null;
+      bpmDot: HTMLElement | null;
+    };
+    let motionEls: MotionEls | null = null;
+    const collectMotionEls = (stage: HTMLElement): MotionEls => ({
+      halo: stage.querySelector('.outer-halo'),
+      innerGlow: stage.querySelector('.shell-inner-glow'),
+      shellGlow: stage.querySelector('.shell-glow'),
+      coverGlow: stage.querySelector('.cover-glow'),
+      coverFrame: stage.querySelector('.cover-frame'),
+      heroDot: stage.querySelector('.hero-live-dot'),
+      sourceDot: stage.querySelector('.rhythm-source i'),
+      bpmDot: stage.querySelector('.bpm-beat-dot'),
+    });
+
     const frame = (now: number) => {
       const demoNow = modeRef.current === 'demo';
-      let raw: RhythmFeatures = IDLE_FEATURES;
-      if (demoNow) {
-        if (simRef.current) raw = simRef.current.tick(now);
-      } else if (engineRef.current) {
-        raw = engineRef.current.tick(now);
-      }
-
       const vr = visualRef.current;
       const playingNow = demoNow ? demoPlayingRef.current : vr.livePlaying;
+      let raw: RhythmFeatures = IDLE_FEATURES;
+      // While paused/idle the audio analyser is not advanced: every visual and
+      // DOM consumer is gated to zeros, so skipping the analysis avoids wasted work.
+      if (playingNow) {
+        if (demoNow) {
+          if (simRef.current) raw = simRef.current.tick(now);
+        } else if (engineRef.current) {
+          raw = engineRef.current.tick(now);
+        }
+      }
+
       const active = playingNow && raw.active && !raw.silent && raw.source !== 'none';
-      const gated: RhythmFeatures = active
-        ? raw
-        : {
-            ...raw,
-            energy: 0,
-            bass: 0,
-            lowMid: 0,
-            mid: 0,
-            high: 0,
-            beat: 0,
-            bpm: 0,
-            spectrum: ZERO_SPECTRUM,
-            genre: IDLE_GENRE,
-            silent: true,
-          };
+      const gated: RhythmFeatures = active ? raw : IDLE_FEATURES;
 
       const stage = stageRef.current;
       if (stage) {
-        const sens = 0.62 + vr.sensitivity * 0.55;
-        stage.style.setProperty('--beat', (active ? clamp(raw.beat * sens) : 0).toFixed(3));
-        stage.style.setProperty('--bass', (active ? clamp(raw.bass * sens) : 0).toFixed(3));
-        stage.style.setProperty('--energy', (active ? clamp(raw.energy * sens) : 0).toFixed(3));
-        stage.style.setProperty('--high', (active ? clamp(raw.high * (0.7 + vr.sensitivity * 0.4)) : 0).toFixed(3));
-        const halo = active ? clamp(0.28 + raw.energy * 0.22 + raw.beat * 0.36) * vr.intensity : 0;
-        stage.style.setProperty('--halo-level', halo.toFixed(3));
+        // Apply beat/energy-driven accents directly to the handful of elements that
+        // animate instead of rewriting CSS custom properties on `.stage` every frame
+        // (which forced a full-subtree style recalculation at 60 fps).
+        if (now - motionAt >= 30) {
+          const sens = 0.62 + vr.sensitivity * 0.55;
+          const beatVal = active ? clamp(raw.beat * sens) : 0;
+          const energyVal = active ? clamp(raw.energy * sens) : 0;
+          const haloVal = active ? clamp(0.28 + raw.energy * 0.22 + raw.beat * 0.36) * vr.intensity : 0;
+          if (
+            Math.abs(beatVal - lastMotion.beat) > 0.0005 ||
+            Math.abs(energyVal - lastMotion.energy) > 0.0005 ||
+            Math.abs(haloVal - lastMotion.halo) > 0.0005
+          ) {
+            motionAt = now;
+            lastMotion.beat = beatVal;
+            lastMotion.energy = energyVal;
+            lastMotion.halo = haloVal;
+            if (!motionEls || !motionEls.halo || !motionEls.halo.isConnected) motionEls = collectMotionEls(stage);
+            if (motionEls.halo) {
+              motionEls.halo.style.opacity = (0.13 + haloVal * 0.4).toFixed(3);
+              motionEls.halo.style.transform = `scale(${(0.986 + haloVal * 0.016).toFixed(4)})`;
+            }
+            if (motionEls.innerGlow) motionEls.innerGlow.style.opacity = (0.1 + energyVal * 0.12 + beatVal * 0.16).toFixed(3);
+            if (motionEls.shellGlow) motionEls.shellGlow.style.opacity = (0.5 + energyVal * 0.4).toFixed(3);
+            if (motionEls.coverGlow) {
+              motionEls.coverGlow.style.opacity = (0.22 + energyVal * 0.2 + beatVal * 0.26).toFixed(3);
+              motionEls.coverGlow.style.transform = `scale(${(0.95 + beatVal * 0.045).toFixed(4)})`;
+            }
+            if (motionEls.coverFrame) motionEls.coverFrame.style.transform = `scale(${(1 + beatVal * 0.018).toFixed(4)})`;
+            if (motionEls.heroDot) {
+              motionEls.heroDot.style.opacity = (0.58 + beatVal * 0.42).toFixed(3);
+              motionEls.heroDot.style.transform = `scale(${(1 + beatVal * 0.35).toFixed(4)})`;
+            }
+            if (motionEls.sourceDot) {
+              const op = demoNow ? 0.5 + beatVal * 0.5 : 0.55 + beatVal * 0.45;
+              motionEls.sourceDot.style.opacity = op.toFixed(3);
+            }
+            if (motionEls.bpmDot) {
+              motionEls.bpmDot.style.opacity = (0.25 + beatVal * 0.75).toFixed(3);
+              motionEls.bpmDot.style.transform = `scale(${(0.8 + beatVal * 0.55).toFixed(4)})`;
+            }
+          }
+        }
       }
 
       const lightMode: 'idle' | 'playing' | 'paused' = demoNow
@@ -572,23 +622,43 @@ export default function App() {
             : 'paused'
           : 'idle';
 
-      lightRef.current?.render(now, {
-        mode: lightMode,
-        style: vr.style,
-        intensity: vr.intensity,
-        sensitivity: vr.sensitivity,
-        features: gated,
-        segmentKey: vr.segmentKey,
-        palette: vr.palette,
-      });
-      emitFrame(gated, now);
+      // Cap canvas painting at ~60 fps even on 120/165 Hz displays; the soft glow
+      // does not need more frames than the eye can follow and this bounds GPU cost.
+      if (now - lastLightAt >= 15.5) {
+        lastLightAt = now;
+        lightRef.current?.render(now, {
+          mode: lightMode,
+          style: vr.style,
+          intensity: vr.intensity,
+          sensitivity: vr.sensitivity,
+          features: gated,
+          segmentKey: vr.segmentKey,
+          palette: vr.palette,
+        });
+      }
+      // Paused/idle frames are static: emit once on entering the idle state so panels
+      // settle to zero, then stay silent until playback resumes.
+      if (active || lastEmitActive !== active) {
+        emitFrame(gated, now);
+      }
+      lastEmitActive = active;
       raf = window.requestAnimationFrame(frame);
     };
     raf = window.requestAnimationFrame(frame);
     return () => window.cancelAnimationFrame(raf);
   }, []);
 
+  /* ---------------- motion elements ---------------- */
   /* ---------------- handlers ---------------- */
+  const handleRetryAnalysis = useCallback(() => {
+    void reanalyzeLive(true);
+  }, []);
+  const handleOpenMatch = useCallback(() => {
+    if (modeRef.current === 'live' && snapshotRef.current?.media) setMatchOpen(true);
+  }, []);
+  const handleEnableAudio = useCallback(() => {
+    void startLoopback();
+  }, []);
   const handleMinimize = useCallback(() => void window.soundlens.windowMinimize(), []);
   const handleToggleMaximize = useCallback(() => {
     void window.soundlens.windowToggleMaximize().then((value) => setMaximized(Boolean(value)));
@@ -605,6 +675,7 @@ export default function App() {
       <div className="shell" ref={shellRef}>
         <div className="shell-grain" aria-hidden="true" />
         <div className="shell-glow" aria-hidden="true" />
+        <div className="shell-inner-glow" aria-hidden="true" />
 
         <TitleBar
           mode={mode}
@@ -659,7 +730,8 @@ export default function App() {
                 error={analysisError}
                 isDemo={isDemo}
                 trackTitle={currentTrack.title}
-                onRetry={() => void reanalyzeLive(true)}
+                onRetry={handleRetryAnalysis}
+                onSeek={isDemo ? (targetMs) => seekDemo(targetMs) : undefined}
               />
 
               <div className="side-col">
@@ -668,10 +740,8 @@ export default function App() {
                   loading={analysisLoading}
                   error={analysisError}
                   isDemo={isDemo}
-                  onRetry={() => void reanalyzeLive(true)}
-                  onOpenMatch={() => {
-                    if (mode === 'live' && liveMedia) setMatchOpen(true);
-                  }}
+                  onRetry={handleRetryAnalysis}
+                  onOpenMatch={handleOpenMatch}
                 />
                 <div className="side-divider" aria-hidden="true" />
                 <RhythmPanel
@@ -679,7 +749,7 @@ export default function App() {
                   isPlaying={isPlaying}
                   audioState={audioState.status}
                   audioMessage={audioState.message}
-                  onEnableAudio={() => void startLoopback()}
+                  onEnableAudio={handleEnableAudio}
                 />
               </div>
             </main>

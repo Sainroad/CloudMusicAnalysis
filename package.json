@@ -1,6 +1,6 @@
 {
   "name": "soundlens",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "声段 SoundLens — AI 识别当前歌曲段落，并驱动窗口四边随节奏律动的桌面应用",
   "main": "electron/main.cjs",

@@ -38,14 +38,11 @@ interface StyleSpec {
   held: number;
 }
 
-interface FlashSample {
-  t: number;
-  v: number;
-}
-
 interface EdgeColor {
   base: Rgb;
   hot: Rgb;
+  baseCss: string;
+  hotCss: string;
 }
 
 const WHITE: Rgb = [255, 250, 242];
@@ -56,6 +53,10 @@ const WHITE: Rgb = [255, 250, 242];
  * stays understated between beats, then flashes bright with a soft outer halo on
  * every beat (with a short cascade around the four sides) and on section changes.
  * When paused or idle the renderer draws a still, dim border and resets all motion.
+ *
+ * Geometry (Path2D), conic gradients and the held-frame output are cached so the
+ * 60 fps loop only re-issues GPU strokes and never rebuilds paths or repaints
+ * identical paused frames.
  */
 const STYLE_SPECS: Record<LightStyle, StyleSpec> = {
   led: { coreWidth: 1.3, glow: 1.0, hot: 0.34, decay: 290, stagger: 48, rest: 0.3, held: 0.26 },
@@ -72,8 +73,31 @@ function mixRgb(a: Rgb, b: Rgb, t: number): Rgb {
   ];
 }
 
-function rgba(rgb: Rgb, alpha: number): string {
-  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${clamp(alpha, 0, 1).toFixed(3)})`;
+function rgbCss(rgb: Rgb): string {
+  return `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+}
+
+function mixCss(from: Rgb, to: Rgb, k: number): string {
+  const r = Math.round(from[0] + (to[0] - from[0]) * k);
+  const g = Math.round(from[1] + (to[1] - from[1]) * k);
+  const b = Math.round(from[2] + (to[2] - from[2]) * k);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+function roundedPath(x: number, y: number, w: number, h: number, r: number): Path2D {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  const path = new Path2D();
+  path.moveTo(x + radius, y);
+  path.lineTo(x + w - radius, y);
+  path.arcTo(x + w, y, x + w, y + radius, radius);
+  path.lineTo(x + w, y + h - radius);
+  path.arcTo(x + w, y + h, x + w - radius, y + h, radius);
+  path.lineTo(x + radius, y + h);
+  path.arcTo(x, y + h, x, y + h - radius, radius);
+  path.lineTo(x, y + radius);
+  path.arcTo(x, y, x + radius, y, radius);
+  path.closePath();
+  return path;
 }
 
 export class EdgeLightRenderer {
@@ -90,23 +114,32 @@ export class EdgeLightRenderer {
   private secondaryRgb: Rgb = [255, 209, 102];
   private accentRgb: Rgb | null = null;
   private lastPaletteSig = '';
+  private paletteVersion = 0;
   /** [top, right, bottom, left] */
   private edgeColors: EdgeColor[] = [
-    { base: [255, 122, 89], hot: [255, 168, 138] },
-    { base: [255, 165, 95], hot: [255, 200, 150] },
-    { base: [255, 209, 102], hot: [255, 224, 156] },
-    { base: [255, 145, 78], hot: [255, 186, 135] },
+    { base: [255, 122, 89], hot: [255, 168, 138], baseCss: 'rgb(255, 122, 89)', hotCss: 'rgb(255, 168, 138)' },
+    { base: [255, 165, 95], hot: [255, 200, 150], baseCss: 'rgb(255, 165, 95)', hotCss: 'rgb(255, 200, 150)' },
+    { base: [255, 209, 102], hot: [255, 224, 156], baseCss: 'rgb(255, 209, 102)', hotCss: 'rgb(255, 224, 156)' },
+    { base: [255, 145, 78], hot: [255, 186, 135], baseCss: 'rgb(255, 145, 78)', hotCss: 'rgb(255, 186, 135)' },
   ];
 
+  private borderPath: Path2D | null = null;
+  private edgePaths: Path2D[] = [];
+  private baseGradient: CanvasGradient | null = null;
+  private hotGradient: CanvasGradient | null = null;
+  private geometryVersion = 0;
+  private heldSignature = '';
+
   private flash = [0, 0, 0, 0];
-  private history: FlashSample[] = [];
+  private historyT: number[] = [];
+  private historyV: number[] = [];
   private surge = 0;
   private lastFrameAt = 0;
 
   constructor(canvas: HTMLCanvasElement, shell: HTMLElement) {
     this.canvas = canvas;
     this.shell = shell;
-    this.ctx = canvas.getContext('2d');
+    this.ctx = canvas.getContext('2d', { alpha: true, desynchronized: true });
     this.resize();
   }
 
@@ -117,36 +150,55 @@ export class EdgeLightRenderer {
     const shellRect = this.shell.getBoundingClientRect();
     const w = Math.max(1, Math.round(stageRect.width));
     const h = Math.max(1, Math.round(stageRect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    // The border light is a soft glow layer rather than crisp text: rendering it at
+    // 1x CSS resolution keeps the outline visually identical while roughly halving
+    // the pixel fill-rate on HiDPI displays.
+    const dpr = 1;
     if (w !== this.cssW || h !== this.cssH || dpr !== this.dpr) {
       this.cssW = w;
       this.cssH = h;
       this.dpr = dpr;
       this.canvas.width = Math.round(w * dpr);
       this.canvas.height = Math.round(h * dpr);
+      this.geometryVersion += 1;
+      this.baseGradient = null;
+      this.hotGradient = null;
+      this.heldSignature = '';
     }
-    this.rect = {
+    const nextRect = {
       x: shellRect.left - stageRect.left,
       y: shellRect.top - stageRect.top,
       w: shellRect.width,
       h: shellRect.height,
       r: Math.min(28, shellRect.width / 2, shellRect.height / 2),
     };
+    const prev = this.rect;
+    const changed = prev.x !== nextRect.x || prev.y !== nextRect.y || prev.w !== nextRect.w || prev.h !== nextRect.h || prev.r !== nextRect.r;
+    this.rect = nextRect;
+    if (changed || !this.borderPath) this._rebuildGeometryPaths();
   }
 
-  private _roundedPath(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
-    const radius = Math.max(0, Math.min(r, w / 2, h / 2));
-    ctx.beginPath();
-    ctx.moveTo(x + radius, y);
-    ctx.lineTo(x + w - radius, y);
-    ctx.arcTo(x + w, y, x + w, y + radius, radius);
-    ctx.lineTo(x + w, y + h - radius);
-    ctx.arcTo(x + w, y + h, x + w - radius, y + h, radius);
-    ctx.lineTo(x + radius, y + h);
-    ctx.arcTo(x, y + h, x, y + h - radius, radius);
-    ctx.lineTo(x, y + radius);
-    ctx.arcTo(x, y, x + radius, y, radius);
-    ctx.closePath();
+  private _rebuildGeometryPaths(): void {
+    const { x, y, w, h, r } = this.rect;
+    const inset = 0.75;
+    this.borderPath = roundedPath(x + inset, y + inset, w - inset * 2, h - inset * 2, Math.max(0, r - inset));
+
+    const segments: Array<[number, number, number, number]> = [
+      [x + r, y + inset, x + w - r, y + inset],
+      [x + w - inset, y + r, x + w - inset, y + h - r],
+      [x + w - r, y + h - inset, x + r, y + h - inset],
+      [x + inset, y + h - r, x + inset, y + r],
+    ];
+    this.edgePaths = segments.map(([x1, y1, x2, y2]) => {
+      const path = new Path2D();
+      path.moveTo(x1, y1);
+      path.lineTo(x2, y2);
+      return path;
+    });
+    this.geometryVersion += 1;
+    this.baseGradient = null;
+    this.hotGradient = null;
+    this.heldSignature = '';
   }
 
   private _applyPalette(palette: LightPalette): void {
@@ -166,29 +218,40 @@ export class EdgeLightRenderer {
       mixRgb(s, p, 0.42),
       a ? mixRgb(a, s, 0.36) : mixRgb(p, s, 0.78),
     ];
-    this.edgeColors = bases.map((base) => ({ base, hot: mixRgb(base, WHITE, 0.24) }));
+    this.edgeColors = bases.map((base) => {
+      const hot = mixRgb(base, WHITE, 0.24);
+      return { base, hot, baseCss: rgbCss(base), hotCss: rgbCss(hot) };
+    });
+    this.paletteVersion += 1;
+    this.baseGradient = null;
+    this.hotGradient = null;
+    this.heldSignature = '';
   }
 
-  private _conicGradient(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    hot: boolean,
-  ): CanvasGradient {
-    const grad = ctx.createConicGradient(0, x + w / 2, y + h / 2);
-    const colorAt = (edge: number) => {
-      const c = this.edgeColors[edge];
-      return rgba(hot ? c.hot : c.base, 1);
-    };
-    // Angle 0 is the right edge; clockwise: right → bottom → left → top → right.
-    grad.addColorStop(0, colorAt(1));
-    grad.addColorStop(0.25, colorAt(2));
-    grad.addColorStop(0.5, colorAt(3));
-    grad.addColorStop(0.75, colorAt(0));
-    grad.addColorStop(1, colorAt(1));
-    return grad;
+  private _ensureGradients(ctx: CanvasRenderingContext2D): void {
+    if (this.baseGradient && this.hotGradient) return;
+    const { x, y, w, h } = this.rect;
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const edges = this.edgeColors;
+    if (!this.baseGradient) {
+      const grad = ctx.createConicGradient(0, cx, cy);
+      grad.addColorStop(0, edges[1].baseCss);
+      grad.addColorStop(0.25, edges[2].baseCss);
+      grad.addColorStop(0.5, edges[3].baseCss);
+      grad.addColorStop(0.75, edges[0].baseCss);
+      grad.addColorStop(1, edges[1].baseCss);
+      this.baseGradient = grad;
+    }
+    if (!this.hotGradient) {
+      const grad = ctx.createConicGradient(0, cx, cy);
+      grad.addColorStop(0, edges[1].hotCss);
+      grad.addColorStop(0.25, edges[2].hotCss);
+      grad.addColorStop(0.5, edges[3].hotCss);
+      grad.addColorStop(0.75, edges[0].hotCss);
+      grad.addColorStop(1, edges[1].hotCss);
+      this.hotGradient = grad;
+    }
   }
 
   private _clear(ctx: CanvasRenderingContext2D): void {
@@ -203,7 +266,8 @@ export class EdgeLightRenderer {
     this.flash[1] = 0;
     this.flash[2] = 0;
     this.flash[3] = 0;
-    this.history = [];
+    this.historyT.length = 0;
+    this.historyV.length = 0;
     this.surge = 0;
     this.lastFrameAt = 0;
   }
@@ -215,21 +279,22 @@ export class EdgeLightRenderer {
     spec: StyleSpec,
     intensity: number,
   ): void {
-    const { x, y, w, h, r } = this.rect;
+    const path = this.borderPath;
+    if (!path) return;
+    this._ensureGradients(ctx);
     const level = (mode === 'paused' ? spec.held : spec.held * 0.6) * (0.72 + 0.28 * intensity);
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    this._roundedPath(ctx, x + 0.75, y + 0.75, w - 1.5, h - 1.5, Math.max(0, r - 0.75));
-    ctx.strokeStyle = this._conicGradient(ctx, x, y, w, h, false);
+    ctx.strokeStyle = this.baseGradient as CanvasGradient;
     ctx.globalAlpha = clamp(level * 0.16, 0, 0.12);
     ctx.lineWidth = 16 * spec.glow;
-    ctx.stroke();
+    ctx.stroke(path);
     ctx.globalAlpha = clamp(level * 0.3, 0, 0.18);
     ctx.lineWidth = 6 * spec.glow;
-    ctx.stroke();
+    ctx.stroke(path);
     ctx.globalAlpha = clamp(level, 0, 0.4);
     ctx.lineWidth = spec.coreWidth * (0.72 + 0.28 * intensity);
-    ctx.stroke();
+    ctx.stroke(path);
     ctx.restore();
   }
 
@@ -240,7 +305,10 @@ export class EdgeLightRenderer {
     energy: number,
     bass: number,
   ): void {
-    const { x, y, w, h, r } = this.rect;
+    const path = this.borderPath;
+    if (!path) return;
+    this._ensureGradients(ctx);
+
     const f0 = clamp(this.flash[0], 0, 1.15);
     const f1 = clamp(this.flash[1], 0, 1.15);
     const f2 = clamp(this.flash[2], 0, 1.15);
@@ -248,70 +316,65 @@ export class EdgeLightRenderer {
     const avg = (f0 + f1 + f2 + f3) / 4;
     const peak = Math.max(f0, f1, f2, f3);
     const level = 0.62 + 0.38 * intensity;
+    const glow = spec.glow;
 
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
 
     // Resting coloured outline + halo, matching the soft glow of the reference cards.
-    const inset = 0.75;
-    this._roundedPath(ctx, x + inset, y + inset, w - inset * 2, h - inset * 2, Math.max(0, r - inset));
-    ctx.strokeStyle = this._conicGradient(ctx, x, y, w, h, false);
-    const baseGlow: Array<[number, number]> = [
-      [3.2 + 2.0 * avg + 1.6 * bass, 0.16 + 0.3 * avg + 0.05 * energy],
-      [6.5 + 4.2 * avg + 2.4 * bass, 0.08 + 0.18 * avg + 0.03 * energy],
-      [11 + 7.0 * avg + 3.0 * bass, 0.04 + 0.11 * avg],
-      [17 + 9.0 * avg + 4.0 * bass, 0.02 + 0.06 * avg],
-    ];
-    for (const [width, alpha] of baseGlow) {
-      ctx.globalAlpha = clamp(alpha * spec.glow * level, 0, 0.55);
-      ctx.lineWidth = width * spec.glow;
-      ctx.stroke();
-    }
+    ctx.strokeStyle = this.baseGradient as CanvasGradient;
+    ctx.globalAlpha = clamp((0.16 + 0.3 * avg + 0.05 * energy) * glow * level, 0, 0.55);
+    ctx.lineWidth = (3.2 + 2.0 * avg + 1.6 * bass) * glow;
+    ctx.stroke(path);
+    ctx.globalAlpha = clamp((0.08 + 0.18 * avg + 0.03 * energy) * glow * level, 0, 0.55);
+    ctx.lineWidth = (6.5 + 4.2 * avg + 2.4 * bass) * glow;
+    ctx.stroke(path);
+    ctx.globalAlpha = clamp((0.04 + 0.11 * avg) * glow * level, 0, 0.55);
+    ctx.lineWidth = (11 + 7.0 * avg + 3.0 * bass) * glow;
+    ctx.stroke(path);
+    ctx.globalAlpha = clamp((0.02 + 0.06 * avg) * glow * level, 0, 0.55);
+    ctx.lineWidth = (17 + 9.0 * avg + 4.0 * bass) * glow;
+    ctx.stroke(path);
     ctx.globalAlpha = clamp(spec.rest * level + 0.09 * energy + 0.34 * peak, 0, 0.9);
     ctx.lineWidth = spec.coreWidth * (0.8 + 0.24 * intensity) * (1 + 0.18 * peak);
-    ctx.stroke();
+    ctx.stroke(path);
 
     // Hot core appears only while a flash is in progress.
     if (peak > 0.03) {
-      ctx.strokeStyle = this._conicGradient(ctx, x, y, w, h, true);
+      ctx.strokeStyle = this.hotGradient as CanvasGradient;
       ctx.globalAlpha = clamp(peak * (0.1 + 0.24 * spec.hot), 0, 0.66);
       ctx.lineWidth = spec.coreWidth * (0.52 + 0.28 * peak);
-      ctx.stroke();
+      ctx.stroke(path);
     }
 
     // Per-edge straight flashes: each side uses its own accent and flashes slightly staggered,
     // echoing the four separately coloured cards in the reference.
-    const edges: Array<{ f: number; color: Rgb; x1: number; y1: number; x2: number; y2: number }> = [
-      { f: f0, color: this.edgeColors[0].base, x1: x + r, y1: y + inset, x2: x + w - r, y2: y + inset },
-      { f: f1, color: this.edgeColors[1].base, x1: x + w - inset, y1: y + r, x2: x + w - inset, y2: y + h - r },
-      { f: f2, color: this.edgeColors[2].base, x1: x + w - r, y1: y + h - inset, x2: x + r, y2: y + h - inset },
-      { f: f3, color: this.edgeColors[3].base, x1: x + inset, y1: y + h - r, x2: x + inset, y2: y + r },
-    ];
+    const flashes = [f0, f1, f2, f3];
+    for (let edgeIndex = 0; edgeIndex < 4; edgeIndex++) {
+      const f = flashes[edgeIndex];
+      if (f <= 0.02) continue;
+      const edgePath = this.edgePaths[edgeIndex];
+      const edgeColor = this.edgeColors[edgeIndex];
+      if (!edgePath || !edgeColor) continue;
 
-    for (const edge of edges) {
-      if (edge.f <= 0.02) continue;
-      const coreColor = mixRgb(edge.color, WHITE, clamp(0.06 + 0.26 * edge.f, 0, 0.34));
-      ctx.beginPath();
-      ctx.moveTo(edge.x1, edge.y1);
-      ctx.lineTo(edge.x2, edge.y2);
-      ctx.strokeStyle = rgba(edge.color, 1);
+      ctx.strokeStyle = edgeColor.baseCss;
+      ctx.globalAlpha = clamp((0.15 + 0.32 * f) * glow * level, 0, 0.55);
+      ctx.lineWidth = (3.0 + 2.2 * f) * glow;
+      ctx.stroke(edgePath);
+      ctx.globalAlpha = clamp((0.08 + 0.2 * f) * glow * level, 0, 0.55);
+      ctx.lineWidth = (6.0 + 4.4 * f) * glow;
+      ctx.stroke(edgePath);
+      ctx.globalAlpha = clamp((0.04 + 0.12 * f) * glow * level, 0, 0.55);
+      ctx.lineWidth = (10.5 + 7.0 * f) * glow;
+      ctx.stroke(edgePath);
+      ctx.globalAlpha = clamp((0.02 + 0.06 * f) * glow * level, 0, 0.55);
+      ctx.lineWidth = (16 + 9.0 * f) * glow;
+      ctx.stroke(edgePath);
 
-      const edgeGlow: Array<[number, number]> = [
-        [3.0 + 2.2 * edge.f, 0.15 + 0.32 * edge.f],
-        [6.0 + 4.4 * edge.f, 0.08 + 0.2 * edge.f],
-        [10.5 + 7.0 * edge.f, 0.04 + 0.12 * edge.f],
-        [16 + 9.0 * edge.f, 0.02 + 0.06 * edge.f],
-      ];
-      for (const [width, alpha] of edgeGlow) {
-        ctx.globalAlpha = clamp(alpha * spec.glow * level, 0, 0.55);
-        ctx.lineWidth = width * spec.glow;
-        ctx.stroke();
-      }
-
-      ctx.strokeStyle = rgba(coreColor, 1);
-      ctx.globalAlpha = clamp(edge.f * 0.92, 0, 0.96);
-      ctx.lineWidth = spec.coreWidth * (0.9 + 0.36 * edge.f) * (0.86 + 0.24 * intensity);
-      ctx.stroke();
+      ctx.strokeStyle = mixCss(edgeColor.base, WHITE, clamp(0.06 + 0.26 * f, 0, 0.34));
+      ctx.globalAlpha = clamp(f * 0.92, 0, 0.96);
+      ctx.lineWidth = spec.coreWidth * (0.9 + 0.36 * f) * (0.86 + 0.24 * intensity);
+      ctx.stroke(edgePath);
     }
 
     ctx.restore();
@@ -325,7 +388,6 @@ export class EdgeLightRenderer {
     const spec = STYLE_SPECS[style] || STYLE_SPECS.led;
 
     this._applyPalette(palette);
-    this._clear(ctx);
 
     const playing =
       mode === 'playing' && features.active && features.source !== 'none' && !features.silent;
@@ -335,13 +397,18 @@ export class EdgeLightRenderer {
       this.lastSegmentKey = segmentKey;
     }
 
-    // Paused, idle and silent moments are completely still: no flowing waves,
-    // no ambient ripples, no ticking pulses — the border simply holds its outline.
+    // Paused, idle and silent moments are completely still: draw the held outline
+    // once and skip identical frames instead of repainting the canvas at 60 fps.
     if (!playing) {
       this._resetMotion();
+      const heldSig = `${mode}|${style}|${intensity.toFixed(3)}|${this.paletteVersion}|${this.geometryVersion}`;
+      if (heldSig === this.heldSignature) return;
+      this.heldSignature = heldSig;
+      this._clear(ctx);
       this._drawHeld(ctx, mode === 'paused' ? 'paused' : 'idle', spec, intensity);
       return;
     }
+    this.heldSignature = '';
 
     const dt = this.lastFrameAt ? clamp((nowMs - this.lastFrameAt) / 1000, 0.004, 0.06) : 1 / 60;
     this.lastFrameAt = nowMs;
@@ -351,8 +418,15 @@ export class EdgeLightRenderer {
     const energy = clamp(features.energy * (0.5 + sensitivity * 0.45), 0, 1);
     const bass = clamp(features.bass * sens, 0, 1);
 
-    this.history.push({ t: nowMs, v: drive });
-    while (this.history.length && nowMs - this.history[0].t > 700) this.history.shift();
+    this.historyT.push(nowMs);
+    this.historyV.push(drive);
+    let drop = 0;
+    const cutoff = nowMs - 700;
+    while (drop < this.historyT.length && this.historyT[drop] < cutoff) drop++;
+    if (drop > 0) {
+      this.historyT.splice(0, drop);
+      this.historyV.splice(0, drop);
+    }
 
     if (this.surge > 0) {
       this.surge *= Math.exp(-dt / 0.5);
@@ -360,12 +434,13 @@ export class EdgeLightRenderer {
     }
 
     const decaySec = spec.decay / 1000;
+    const sampleCount = this.historyT.length;
     for (let i = 0; i < 4; i++) {
       const target = nowMs - i * spec.stagger;
       let sample = 0;
-      for (let k = this.history.length - 1; k >= 0; k--) {
-        if (this.history[k].t <= target) {
-          sample = this.history[k].v;
+      for (let k = sampleCount - 1; k >= 0; k--) {
+        if (this.historyT[k] <= target) {
+          sample = this.historyV[k];
           break;
         }
       }
@@ -373,11 +448,16 @@ export class EdgeLightRenderer {
       this.flash[i] = clamp(Math.max(sample + this.surge, held), 0, 1.15);
     }
 
+    this._clear(ctx);
     this._drawPlaying(ctx, spec, intensity, energy, bass);
   }
 
   destroy(): void {
     this.ctx = null;
+    this.borderPath = null;
+    this.edgePaths = [];
+    this.baseGradient = null;
+    this.hotGradient = null;
     this._resetMotion();
   }
 }

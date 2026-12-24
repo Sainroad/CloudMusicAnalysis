@@ -79,11 +79,6 @@ img {
   --seg-color-2: #e0b27c;
   --seg-accent: #e0b27c;
   --seg-tint: rgba(127, 159, 186, 0.14);
-  --beat: 0;
-  --bass: 0;
-  --energy: 0;
-  --high: 0;
-  --halo-level: 0;
   position: relative;
   width: 100%;
   height: 100%;
@@ -106,8 +101,8 @@ img {
     var(--seg-color)
   );
   filter: blur(26px) saturate(1.35) brightness(1.02);
-  opacity: calc(0.13 + var(--halo-level) * 0.4);
-  transform: scale(calc(0.986 + var(--halo-level) * 0.016));
+  opacity: 0.13;
+  transform: scale(0.986);
   will-change: opacity, transform;
   pointer-events: none;
 }
@@ -146,8 +141,7 @@ img {
   mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.8), transparent 42%);
 }
 
-.shell::after {
-  content: '';
+.shell-inner-glow {
   position: absolute;
   inset: 0;
   z-index: 1;
@@ -156,7 +150,8 @@ img {
   box-shadow:
     inset 0 0 52px -22px color-mix(in srgb, var(--seg-color) 52%, transparent),
     inset 0 0 14px -6px color-mix(in srgb, var(--seg-color-2) 30%, transparent);
-  opacity: calc(0.1 + var(--energy) * 0.12 + var(--beat) * 0.16);
+  opacity: 0.1;
+  will-change: opacity;
 }
 
 .shell-grain {
@@ -179,7 +174,8 @@ img {
   pointer-events: none;
   background: radial-gradient(closest-side, color-mix(in srgb, var(--seg-color) 16%, transparent), transparent 72%);
   filter: blur(22px);
-  opacity: calc(0.5 + var(--energy) * 0.4);
+  opacity: 0.5;
+  will-change: opacity;
 }
 
 .edge-canvas {
@@ -574,8 +570,8 @@ img {
   border-radius: 30px;
   background: var(--seg-color);
   filter: blur(44px);
-  opacity: calc(0.22 + var(--energy) * 0.2 + var(--beat) * 0.26);
-  transform: scale(calc(0.95 + var(--beat) * 0.045));
+  opacity: 0.22;
+  transform: scale(0.95);
   transition: background 0.5s ease;
   will-change: opacity, transform;
 }
@@ -623,7 +619,7 @@ img {
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: #10141a;
   box-shadow: 0 22px 44px -22px rgba(0, 0, 0, 0.85);
-  transform: scale(calc(1 + var(--beat) * 0.018));
+  transform: scale(1);
   transition: transform 0.12s linear;
   will-change: transform;
 }
@@ -891,8 +887,9 @@ img {
   box-shadow:
     0 0 0 3px color-mix(in srgb, var(--seg-color) 18%, transparent),
     0 0 12px var(--seg-color);
-  opacity: calc(0.58 + var(--beat) * 0.42);
-  transform: scale(calc(1 + var(--beat) * 0.35));
+  opacity: 0.58;
+  transform: scale(1);
+  will-change: opacity, transform;
 }
 
 .hero-count {
@@ -1121,6 +1118,67 @@ img {
   gap: 3px;
   height: 38px;
   padding: 0 1px;
+}
+
+.timeline-track.is-interactive {
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.timeline-track.is-interactive:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--seg-color) 55%, transparent);
+  outline-offset: 4px;
+  border-radius: 8px;
+}
+
+.timeline-track.is-interactive.is-scrubbing {
+  cursor: grabbing;
+}
+
+.timeline-track.is-interactive:hover .tl-playhead,
+.timeline-track.is-interactive.is-scrubbing .tl-playhead {
+  box-shadow:
+    0 0 12px rgba(255, 255, 255, 0.95),
+    0 0 26px var(--seg-color);
+}
+
+.timeline-track.is-scrubbing .tl-playhead {
+  width: 3px;
+  margin-left: -1.5px;
+  transition: none;
+}
+
+.timeline-track.is-scrubbing .tl-playhead i {
+  top: -4px;
+  width: 9px;
+  height: 9px;
+  margin-left: -4.5px;
+}
+
+.timeline-track.is-scrubbing .tl-tip {
+  opacity: 0 !important;
+  visibility: hidden !important;
+}
+
+.tl-scrub-tip {
+  position: absolute;
+  top: -24px;
+  z-index: 12;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(14, 17, 23, 0.96);
+  box-shadow: 0 8px 20px -10px rgba(0, 0, 0, 0.9);
+  font-family: var(--font-display);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateX(-50%);
 }
 
 .tl-block {
@@ -1862,7 +1920,8 @@ img {
 .rhythm-source.is-live i {
   background: #5fe0b0;
   box-shadow: 0 0 9px rgba(95, 224, 176, 0.85);
-  opacity: calc(0.55 + var(--beat) * 0.45);
+  opacity: 0.55;
+  will-change: opacity;
 }
 
 .rhythm-source.is-demo {
@@ -1873,7 +1932,8 @@ img {
 
 .rhythm-source.is-demo i {
   background: var(--seg-color);
-  opacity: calc(0.5 + var(--beat) * 0.5);
+  opacity: 0.5;
+  will-change: opacity;
 }
 
 .rhythm-source.is-pending {
@@ -1939,8 +1999,9 @@ img {
   border-radius: 50%;
   background: var(--seg-color);
   box-shadow: 0 0 12px var(--seg-color);
-  opacity: calc(0.25 + var(--beat) * 0.75);
-  transform: scale(calc(0.8 + var(--beat) * 0.55));
+  opacity: 0.25;
+  transform: scale(0.8);
+  will-change: opacity, transform;
 }
 
 .bpm-caption {

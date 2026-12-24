@@ -34,7 +34,23 @@ export class SimulatedRhythm {
   private paused = false;
   private pausedTotal = 0;
   private moodScale = 0.84;
-  private features: RhythmFeatures = this._empty();
+  private readonly spectrum: number[] = new Array<number>(SPECTRUM_BARS).fill(0);
+  private readonly demoGenre: GenreSnapshot = { ...DEMO_GENRE, alternates: DEMO_GENRE.alternates };
+  private readonly features: RhythmFeatures = {
+    source: 'demo',
+    active: true,
+    silent: true,
+    energy: 0,
+    bass: 0,
+    lowMid: 0,
+    mid: 0,
+    high: 0,
+    beat: 0,
+    bpm: this.bpm,
+    spectrum: this.spectrum,
+    genre: IDLE_GENRE,
+    updatedAt: 0,
+  };
 
   start(now: number): void {
     this.startAt = now;
@@ -65,36 +81,33 @@ export class SimulatedRhythm {
     return Math.max(0, (now - this.startAt - this.pausedTotal - pausedNow) / 1000);
   }
 
-  private _empty(): RhythmFeatures {
-    return {
-      source: 'demo',
-      active: true,
-      silent: true,
-      energy: 0,
-      bass: 0,
-      lowMid: 0,
-      mid: 0,
-      high: 0,
-      beat: 0,
-      bpm: this.bpm,
-      spectrum: new Array<number>(SPECTRUM_BARS).fill(0),
-      genre: IDLE_GENRE,
-      updatedAt: 0,
-    };
-  }
-
   tick(now: number): RhythmFeatures {
+    const f = this.features;
+    if (this.paused) {
+      if (f.silent === false || f.energy !== 0) {
+        this.spectrum.fill(0);
+      }
+      f.source = 'demo';
+      f.active = true;
+      f.silent = true;
+      f.energy = 0;
+      f.bass = 0;
+      f.lowMid = 0;
+      f.mid = 0;
+      f.high = 0;
+      f.beat = 0;
+      f.bpm = this.bpm;
+      f.genre = IDLE_GENRE;
+      f.updatedAt = now;
+      return f;
+    }
+
     const t = this._elapsed(now);
     const beats = (t * this.bpm) / 60;
     const beatPhase = beats % 1;
     const beatIndex = Math.floor(beats);
     const downbeat = beatIndex % 4 === 0;
     const mood = this.moodScale;
-
-    if (this.paused) {
-      this.features = { ...this._empty(), updatedAt: now };
-      return this.features;
-    }
 
     const kick = Math.exp(-beatPhase * 6.4) * (downbeat ? 1 : 0.8);
     const snare = beatIndex % 4 === 2 ? Math.exp(-beatPhase * 8.8) : 0;
@@ -108,7 +121,7 @@ export class SimulatedRhythm {
     const energy = clamp(bass * 0.44 + lowMid * 0.2 + mid * 0.23 + high * 0.13 + 0.05);
     const beat = clamp(kick * (downbeat ? 1 : 0.76));
 
-    const spectrum: number[] = new Array(SPECTRUM_BARS);
+    const spectrum = this.spectrum;
     for (let k = 0; k < SPECTRUM_BARS; k++) {
       const p = k / (SPECTRUM_BARS - 1);
       if (p < 0.26) {
@@ -129,21 +142,20 @@ export class SimulatedRhythm {
       }
     }
 
-    this.features = {
-      source: 'demo',
-      active: true,
-      silent: false,
-      energy,
-      bass,
-      lowMid,
-      mid,
-      high,
-      beat,
-      bpm: this.bpm,
-      spectrum,
-      genre: { ...DEMO_GENRE, updatedAt: now },
-      updatedAt: now,
-    };
-    return this.features;
+    this.demoGenre.updatedAt = now;
+    f.source = 'demo';
+    f.active = true;
+    f.silent = false;
+    f.energy = energy;
+    f.bass = bass;
+    f.lowMid = lowMid;
+    f.mid = mid;
+    f.high = high;
+    f.beat = beat;
+    f.bpm = this.bpm;
+    f.spectrum = spectrum;
+    f.genre = this.demoGenre;
+    f.updatedAt = now;
+    return f;
   }
 }
