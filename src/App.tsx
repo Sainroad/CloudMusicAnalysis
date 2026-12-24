@@ -16,7 +16,15 @@ import { clamp, errorMessage, nextSectionAt, sectionAt } from './lib/format';
 import { LivePositionClock } from './lib/positionClock';
 import { extractCoverAccent, IDLE_THEME, SECTION_META, type SectionTheme } from './lib/sectionMeta';
 import { emitFrame } from './lib/visualBus';
-import type { AITestResult, AnalysisResult, AppSettings, LightStyle, MediaSnapshot } from './types';
+import type {
+  AITestResult,
+  AnalysisResult,
+  AppSettings,
+  LightStyle,
+  MediaSnapshot,
+  PlayerControlState,
+  PlayerControlRequest,
+} from './types';
 
 const DEMO_MEDIA = buildDemoMedia();
 const DEMO_START_OFFSET_MS = 60;
@@ -73,6 +81,8 @@ export default function App() {
   const [matchOpen, setMatchOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [toast, setToast] = useState<ToastState | null>(null);
+  const [playerCtl, setPlayerCtl] = useState<{ available: boolean; playing: boolean } | null>(null);
+  const [playerBusy, setPlayerBusy] = useState(false);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -85,6 +95,16 @@ export default function App() {
   const analysisRef = useRef<AnalysisResult | null>(null);
   const analysisSeqRef = useRef(0);
   const liveClockRef = useRef(new LivePositionClock());
+  const playerRef = useRef({
+    available: false,
+    positionMs: 0,
+    durationMs: 0,
+    playing: false,
+    anchorAt: 0,
+  });
+  const playerBusyRef = useRef(false);
+  const livePosRef = useRef(0);
+  const livePlayingRef = useRef(false);
   const demoAnchorPosRef = useRef(0);
   const demoAnchorTimeRef = useRef(0);
   const demoPlayingRef = useRef(true);
@@ -278,6 +298,68 @@ export default function App() {
     if (target) seekDemo(target.startMs + DEMO_START_OFFSET_MS, demoPlayingRef.current);
   }
 
+  function applyPlayerState(next: PlayerControlState, fromPoll = false) {
+    if (!next || !next.available || !Number.isFinite(Number(next.durationMs))) return;
+    const now = performance.now();
+    const prev = playerRef.current;
+    let positionMs = Math.max(0, Math.round(Number(next.positionMs) || 0));
+    if (fromPoll && prev.available && prev.playing && Boolean(next.playing)) {
+      const predicted = prev.positionMs + (now - prev.anchorAt);
+      // NetEase updates its progress in coarse chunks; never let a poll drag the
+      // interpolated timeline backwards while playback continues.
+      if (Math.abs(positionMs - predicted) <= 2200) positionMs = Math.max(positionMs, predicted);
+    }
+    const state = {
+      available: true,
+      positionMs,
+      durationMs: Math.max(0, Math.round(Number(next.durationMs) || 0)),
+      playing: Boolean(next.playing),
+      anchorAt: now,
+    };
+    playerRef.current = state;
+    setPlayerCtl((previous) =>
+      previous && previous.available && previous.playing === state.playing
+        ? previous
+        : { available: true, playing: state.playing },
+    );
+    setPositionMs(state.positionMs);
+  }
+
+  async function controlLive(action: 'seek' | 'toggle', targetMs?: number) {
+    if (modeRef.current !== 'live') return;
+    const media = snapshotRef.current?.media;
+    if (!media || !media.isNetEase) return;
+    if (playerBusyRef.current) return;
+    playerBusyRef.current = true;
+    setPlayerBusy(true);
+    const wasEnabled = playerRef.current.available;
+    const desiredPlaying = !livePlayingRef.current;
+    const payload: PlayerControlRequest = {
+      action: action === 'seek' ? 'seek' : desiredPlaying ? 'play' : 'pause',
+      resume: {
+        positionMs: Math.round(livePosRef.current || 0),
+        playing: Boolean(livePlayingRef.current),
+      },
+    };
+    if (action === 'seek') payload.positionMs = Math.max(0, Number(targetMs) || 0);
+    if (!wasEnabled) showToast('正在重启网易云以启用播放控制…');
+    try {
+      const result = await window.soundlens.controlPlayer(payload);
+      if (modeRef.current !== 'live') return;
+      if (result && result.ok && result.available) {
+        applyPlayerState(result);
+        if (result.restarted) showToast('已启用网易云播放控制');
+      } else {
+        showToast(`播放控制不可用：${result && result.error ? result.error : '未知错误'}`, 'warn');
+      }
+    } catch (error) {
+      showToast(`播放控制失败：${errorMessage(error)}`, 'warn');
+    } finally {
+      playerBusyRef.current = false;
+      setPlayerBusy(false);
+    }
+  }
+
   /* ---------------- data bootstrap & subscriptions ---------------- */
   useEffect(() => {
     let cancelled = false;
@@ -388,6 +470,42 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [mode, liveMedia, analysis]);
 
+  /* ---------------- NetEase playback control bridge ---------------- */
+  useEffect(() => {
+    if (mode !== 'live' || !liveMedia?.isNetEase) {
+      playerRef.current = { ...playerRef.current, available: false, playing: false };
+      setPlayerCtl(null);
+      return;
+    }
+    playerRef.current = { available: false, positionMs: 0, durationMs: 0, playing: false, anchorAt: 0 };
+    setPlayerCtl(null);
+    let cancelled = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const state = await window.soundlens.getPlayerState();
+        if (cancelled || modeRef.current !== 'live') return;
+        const media = snapshotRef.current?.media;
+        if (!media?.isNetEase) return;
+        if (state && state.ok && state.available && Number.isFinite(Number(state.durationMs))) {
+          applyPlayerState(state, true);
+        } else if (playerRef.current.available) {
+          playerRef.current = { ...playerRef.current, available: false, playing: false };
+          setPlayerCtl({ available: false, playing: false });
+        }
+      } catch {
+        // Fall back to the estimated clock while the control port is unavailable.
+      } finally {
+        if (!cancelled) timer = window.setTimeout(poll, 650);
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, liveMedia?.trackKey, liveMedia?.isNetEase]);
+
   /* ---------------- demo clock & position ticker ---------------- */
   useEffect(() => {
     const tick = () => {
@@ -405,9 +523,21 @@ export default function App() {
       } else {
         const media = snapshotRef.current?.media;
         if (media) {
-          const duration = analysisRef.current?.durationMs || media.durationMs || 0;
-          setPositionMs(liveClockRef.current.position(performance.now(), duration));
+          if (playerRef.current.available && media.isNetEase) {
+            const pc = playerRef.current;
+            const duration = pc.durationMs || analysisRef.current?.durationMs || media.durationMs || 0;
+            const elapsed = pc.playing ? performance.now() - pc.anchorAt : 0;
+            const pos = Math.min(duration > 0 ? duration : Number.MAX_SAFE_INTEGER, Math.max(0, pc.positionMs + elapsed));
+            livePosRef.current = pos;
+            setPositionMs(pos);
+          } else {
+            const duration = analysisRef.current?.durationMs || media.durationMs || 0;
+            const pos = liveClockRef.current.position(performance.now(), duration);
+            livePosRef.current = pos;
+            setPositionMs(pos);
+          }
         } else {
+          livePosRef.current = 0;
           setPositionMs(0);
         }
       }
@@ -419,10 +549,18 @@ export default function App() {
   /* ---------------- derived view model ---------------- */
   const isDemo = mode === 'demo';
   const currentTrack = isDemo ? DEMO_MEDIA : liveMedia;
-  const isPlaying = isDemo ? demoPlaying : Boolean(liveMedia?.isPlaying);
+  const playerActive = Boolean(!isDemo && liveMedia?.isNetEase && playerCtl?.available);
+  const isPlaying = isDemo
+    ? demoPlaying
+    : playerActive
+      ? Boolean(playerCtl?.playing)
+      : Boolean(liveMedia?.isPlaying);
   const timelineDuration = Math.max(
     1,
-    analysis?.durationMs || (isDemo ? DEMO_DURATION_MS : currentTrack?.durationMs || 1),
+    analysis?.durationMs ||
+      (isDemo
+        ? DEMO_DURATION_MS
+        : (playerActive && playerRef.current.durationMs) || currentTrack?.durationMs || 1),
   );
   const rawPosition = clamp(positionMs, 0, timelineDuration);
   const currentSection = analysis ? sectionAt(analysis.sections, rawPosition) : null;
@@ -450,6 +588,8 @@ export default function App() {
   } else if (snapshot?.helperError) {
     sourceLabel = '媒体桥接异常';
   }
+
+  livePlayingRef.current = isPlaying;
 
   visualRef.current = {
     palette: { primary: theme.primary, secondary: theme.secondary, accent: paletteAccent },
@@ -715,9 +855,13 @@ export default function App() {
                 positionMs={rawPosition}
                 durationMs={timelineDuration}
                 hasNextDemo={Boolean(nextSection)}
+                playerEnabled={playerActive}
+                playerBusy={playerBusy}
                 onToggleDemo={toggleDemoPlayback}
                 onReplayDemo={() => seekDemo(0, true)}
                 onNextDemoSection={nextDemoSection}
+                onToggleLive={() => void controlLive('toggle')}
+                onSeekLive={(target) => void controlLive('seek', target)}
               />
 
               <SegmentStage

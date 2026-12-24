@@ -802,9 +802,83 @@ img {
   white-space: nowrap;
 }
 
+.live-transport {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.live-seek {
+  flex: 1;
+  min-width: 0;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  outline: none;
+}
+
+.live-seek::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--seg-color) 0%,
+    var(--seg-color-2) var(--seek-pct, 0%),
+    rgba(255, 255, 255, 0.13) var(--seek-pct, 0%)
+  );
+}
+
+.live-seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background: var(--ink);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--seg-color) 34%, transparent);
+  transition: transform 0.16s var(--ease-out);
+}
+
+.live-seek:hover:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.14);
+}
+
+.live-seek:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.live-seek-spin {
+  flex: none;
+  color: var(--seg-color-2);
+}
+
+.live-control-tag {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.live-control-tag.is-ready {
+  color: var(--seg-color-2);
+  border-color: color-mix(in srgb, var(--seg-color) 38%, transparent);
+}
+
 .live-sync-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 11px;
   line-height: 1.5;
@@ -814,6 +888,16 @@ img {
 .live-sync-row svg {
   flex: none;
   color: var(--seg-color);
+}
+
+.spin {
+  animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* ---------------- segment stage (center) ---------------- */

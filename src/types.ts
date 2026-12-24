@@ -148,6 +148,22 @@ export interface AITestResult {
   error?: string;
 }
 
+export interface PlayerControlState {
+  ok: boolean;
+  available: boolean;
+  positionMs?: number;
+  durationMs?: number;
+  playing?: boolean;
+  restarted?: boolean;
+  error?: string;
+}
+
+export interface PlayerControlRequest {
+  action: 'seek' | 'toggle' | 'play' | 'pause';
+  positionMs?: number;
+  resume?: { positionMs: number; playing: boolean };
+}
+
 export interface SoundLensApi {
   getSettings(): Promise<AppSettings>;
   updateSettings(patch: Record<string, unknown>): Promise<AppSettings>;
@@ -156,6 +172,8 @@ export interface SoundLensApi {
   analyzeTrack(track: MediaInfo, options?: { force?: boolean }): Promise<AnalysisResult>;
   bindTrack(track: MediaInfo, songId: string | null): Promise<BindTrackResult>;
   searchNetease(query: string): Promise<NetEaseSearchResult[]>;
+  getPlayerState(): Promise<PlayerControlState>;
+  controlPlayer(payload: PlayerControlRequest): Promise<PlayerControlState>;
   onMediaUpdate(callback: (snapshot: MediaSnapshot) => void): () => void;
   onMaximizedChange(callback: (maximized: boolean) => void): () => void;
   windowMinimize(): Promise<void>;

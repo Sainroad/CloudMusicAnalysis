@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('soundlens', {
   analyzeTrack: (track, options) => ipcRenderer.invoke('track:analyze', track, options || {}),
   bindTrack: (track, songId) => ipcRenderer.invoke('track:bind', track, songId),
   searchNetease: (query) => ipcRenderer.invoke('netease:search', query),
+  getPlayerState: () => ipcRenderer.invoke('player:state'),
+  controlPlayer: (payload) => ipcRenderer.invoke('player:control', payload || {}),
   onMediaUpdate: (callback) => {
     const handler = (_event, snapshot) => callback(snapshot);
     ipcRenderer.on('media:update', handler);

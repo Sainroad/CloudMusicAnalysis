@@ -15,6 +15,7 @@ const { SettingsStore } = require('./services/settings.cjs');
 const { MediaService } = require('./services/media.cjs');
 const { NetEaseService } = require('./services/netease.cjs');
 const { SegmentService } = require('./services/segment.cjs');
+const { NetEaseControl } = require('./services/netease-control.cjs');
 
 app.setName('SoundLens');
 if (process.env.SOUNDLENS_USER_DATA) {
@@ -32,6 +33,7 @@ let settingsStore = null;
 let mediaService = null;
 let neteaseService = null;
 let segmentService = null;
+let playerControl = null;
 let lastMediaSnapshot = {
   ok: true,
   timestamp: Date.now(),
@@ -123,6 +125,63 @@ function registerIpc() {
     return segmentService.searchBinding(q);
   });
 
+  ipcMain.handle('player:state', async () => {
+    try {
+      const state = await playerControl.getState();
+      if (!state) return { ok: true, available: false };
+      return { ok: true, available: true, ...state };
+    } catch {
+      return { ok: true, available: false };
+    }
+  });
+
+  ipcMain.handle('player:control', async (_event, payload = {}) => {
+    const action = String(payload.action || '');
+    const resume = payload.resume && typeof payload.resume === 'object' ? payload.resume : null;
+    try {
+      let state = null;
+      let restarted = false;
+      try {
+        state = await playerControl.getState();
+      } catch {
+        state = null;
+      }
+      if (!state) {
+        await playerControl.restartWithDebug();
+        restarted = true;
+        state = await playerControl.getState();
+      }
+      if (!state) throw new Error('未能连接到网易云播放器');
+      if (restarted && resume) {
+        const keepPosition = Math.max(0, Number(resume.positionMs) || 0);
+        if (keepPosition > 0 && state.durationMs > 0) {
+          state = await playerControl.seek(Math.min(keepPosition, state.durationMs - 500));
+        }
+        if (
+          action === 'seek' &&
+          typeof resume.playing === 'boolean' &&
+          state &&
+          state.playing !== resume.playing
+        ) {
+          state = await playerControl.setPlaying(resume.playing, state);
+        }
+      }
+      if (action === 'seek') {
+        state = await playerControl.seek(Math.max(0, Number(payload.positionMs) || 0));
+      } else if (action === 'toggle' || action === 'play' || action === 'pause') {
+        const desired = action === 'toggle' ? !Boolean(state.playing) : action === 'play';
+        state = await playerControl.setPlaying(desired, state);
+        if (state && state.playing !== desired) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          state = await playerControl.setPlaying(desired, state);
+        }
+      }
+      return { ok: true, available: true, restarted, ...(state || {}) };
+    } catch (error) {
+      return { ok: false, available: false, error: error.message || String(error) };
+    }
+  });
+
   ipcMain.handle('window:minimize', () => {
     if (mainWindow) mainWindow.minimize();
   });
@@ -211,6 +270,7 @@ async function init() {
   settingsStore = new SettingsStore(userData, { safeStorage });
   neteaseService = new NetEaseService({ cacheDir });
   segmentService = new SegmentService({ settingsStore, netease: neteaseService, cacheDir });
+  playerControl = new NetEaseControl({ port: 9222 });
 
   // In a packaged build smtc.ps1 lives in app.asar.unpacked so PowerShell can execute it.
   const runtimeDir = __dirname.replace(/app\.asar(?=$|[\\/])/, 'app.asar.unpacked');
@@ -249,6 +309,7 @@ if (!gotLock) {
   app.on('before-quit', () => {
     quitting = true;
     if (mediaService) mediaService.stop();
+    if (playerControl) playerControl.close();
   });
 
   app.on('window-all-closed', () => {
