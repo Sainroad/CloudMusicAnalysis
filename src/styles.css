@@ -600,6 +600,10 @@ img {
   animation-play-state: paused;
 }
 
+.stage.is-paused .lyric-wave i {
+  animation-play-state: paused;
+}
+
 .cover-disc-label {
   position: absolute;
   inset: 34%;

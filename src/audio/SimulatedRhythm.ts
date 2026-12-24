@@ -92,20 +92,7 @@ export class SimulatedRhythm {
     const mood = this.moodScale;
 
     if (this.paused) {
-      const cur = this.features;
-      const spectrum = cur.spectrum.map((v) => v * 0.84);
-      this.features = {
-        ...cur,
-        energy: cur.energy * 0.84,
-        bass: cur.bass * 0.82,
-        lowMid: cur.lowMid * 0.84,
-        mid: cur.mid * 0.86,
-        high: cur.high * 0.8,
-        beat: cur.beat * 0.8,
-        silent: cur.energy < 0.08,
-        spectrum,
-        updatedAt: now,
-      };
+      this.features = { ...this._empty(), updatedAt: now };
       return this.features;
     }
 

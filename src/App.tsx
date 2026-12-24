@@ -577,7 +577,7 @@ export default function App() {
         style: vr.style,
         intensity: vr.intensity,
         sensitivity: vr.sensitivity,
-        features: raw,
+        features: gated,
         segmentKey: vr.segmentKey,
         palette: vr.palette,
       });
@@ -600,7 +600,7 @@ export default function App() {
   const handleSearch = useCallback((query: string) => window.soundlens.searchNetease(query), []);
 
   return (
-    <div className="stage" ref={stageRef} style={stageStyle}>
+    <div className={`stage${isPlaying ? '' : ' is-paused'}`} ref={stageRef} style={stageStyle}>
       <div className="outer-halo" aria-hidden="true" />
       <div className="shell" ref={shellRef}>
         <div className="shell-grain" aria-hidden="true" />

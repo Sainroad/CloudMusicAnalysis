@@ -21,82 +21,46 @@ export interface LightRenderOptions {
 
 type Rgb = [number, number, number];
 
-interface LayerSpec {
-  /** Base depth of the water band measured inward from the window edge. */
-  base: number;
-  amp: number;
-  alpha: number;
-  lambda: number;
-  speed: number;
-  phase: number;
-  /** Strength of the luminous crest line at the wave boundary (0 hides it). */
-  crest: number;
-  bulgeFactor?: number;
-}
-
 interface StyleSpec {
-  depth: number;
-  bulge: number;
-  rimWidth: number;
-  rippleMax: number;
-  rippleLife: number;
-  beatRipple: number;
-  layers: LayerSpec[];
+  /** Resting thickness of the crisp border stroke (css px). */
+  coreWidth: number;
+  /** Multiplier for the outer glow spread. */
+  glow: number;
+  /** How far the flash core is pushed toward white. */
+  hot: number;
+  /** Exponential decay time of one beat flash (ms). */
+  decay: number;
+  /** Delay between adjacent edges so a flash travels around the frame (ms). */
+  stagger: number;
+  /** Resting border opacity while playing. */
+  rest: number;
+  /** Static border opacity while paused. */
+  held: number;
 }
 
-interface Ripple {
-  born: number;
-  delay: number;
-  life: number;
-  strength: number;
-  maxInset: number;
+interface FlashSample {
+  t: number;
+  v: number;
 }
 
-const TAU = Math.PI * 2;
-const EDGE_PHASES = [0.35, 1.85, 3.4, 4.9];
-const EDGE_SPINS = [1, -1, 1, -1];
-const EDGE_TINTS = [0.32, 0.68, 0.22, 0.78];
+interface EdgeColor {
+  base: Rgb;
+  hot: Rgb;
+}
 
+const WHITE: Rgb = [255, 250, 242];
+
+/**
+ * Card-border flash system. Inspired by the four metric cards of a dashboard:
+ * each side of the window carries its own accent hue in a crisp rounded outline,
+ * stays understated between beats, then flashes bright with a soft outer halo on
+ * every beat (with a short cascade around the four sides) and on section changes.
+ * When paused or idle the renderer draws a still, dim border and resets all motion.
+ */
 const STYLE_SPECS: Record<LightStyle, StyleSpec> = {
-  led: {
-    depth: 1.0,
-    bulge: 22,
-    rimWidth: 1.5,
-    rippleMax: 62,
-    rippleLife: 900,
-    beatRipple: 0.62,
-    layers: [
-      { base: 34, amp: 13, alpha: 0.2, lambda: 320, speed: 0.42, phase: 0.0, crest: 0 },
-      { base: 22, amp: 13, alpha: 0.28, lambda: 240, speed: 0.62, phase: 1.7, crest: 0 },
-      { base: 11, amp: 12, alpha: 0.4, lambda: 200, speed: 0.86, phase: 3.1, crest: 1, bulgeFactor: 1.0 },
-    ],
-  },
-  neon: {
-    depth: 0.86,
-    bulge: 16,
-    rimWidth: 1.25,
-    rippleMax: 68,
-    rippleLife: 1000,
-    beatRipple: 0.56,
-    layers: [
-      { base: 20, amp: 10, alpha: 0.14, lambda: 280, speed: 0.52, phase: 0.4, crest: 0 },
-      { base: 11, amp: 11, alpha: 0.3, lambda: 200, speed: 0.92, phase: 2.1, crest: 1, bulgeFactor: 1.0 },
-      { base: 22, amp: 9, alpha: 0.23, lambda: 240, speed: 0.7, phase: 4.0, crest: 0.55, bulgeFactor: 0.9 },
-    ],
-  },
-  soft: {
-    depth: 1.25,
-    bulge: 28,
-    rimWidth: 2.3,
-    rippleMax: 50,
-    rippleLife: 1500,
-    beatRipple: 0.7,
-    layers: [
-      { base: 46, amp: 16, alpha: 0.19, lambda: 420, speed: 0.3, phase: 0.2, crest: 0 },
-      { base: 30, amp: 16, alpha: 0.25, lambda: 330, speed: 0.43, phase: 1.5, crest: 0, bulgeFactor: 1.05 },
-      { base: 16, amp: 14, alpha: 0.32, lambda: 280, speed: 0.55, phase: 2.9, crest: 1, bulgeFactor: 1.15 },
-    ],
-  },
+  led: { coreWidth: 1.3, glow: 1.0, hot: 0.34, decay: 290, stagger: 48, rest: 0.3, held: 0.26 },
+  neon: { coreWidth: 1.65, glow: 1.38, hot: 0.5, decay: 360, stagger: 58, rest: 0.36, held: 0.32 },
+  soft: { coreWidth: 1.2, glow: 1.78, hot: 0.26, decay: 480, stagger: 72, rest: 0.26, held: 0.24 },
 };
 
 function mixRgb(a: Rgb, b: Rgb, t: number): Rgb {
@@ -112,12 +76,6 @@ function rgba(rgb: Rgb, alpha: number): string {
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${clamp(alpha, 0, 1).toFixed(3)})`;
 }
 
-/**
- * Water-wave edge light. Instead of an LED bead strip, each of the four edges
- * grows layered translucent waves that swell toward the centre of the window.
- * Beats send rounded-rect ripples gliding inward and section changes release a
- * stronger ripple surge. Geometry follows the rounded shell rectangle.
- */
 export class EdgeLightRenderer {
   private canvas: HTMLCanvasElement;
   private shell: HTMLElement;
@@ -126,15 +84,24 @@ export class EdgeLightRenderer {
   private cssW = 0;
   private cssH = 0;
   private dpr = 1;
+
   private lastSegmentKey = '';
-  private segmentAt = -10000;
-  private ripples: Ripple[] = [];
-  private lastBeatRippleAt = -10000;
-  private lastAmbientAt = -10000;
   private primaryRgb: Rgb = [255, 122, 89];
   private secondaryRgb: Rgb = [255, 209, 102];
   private accentRgb: Rgb | null = null;
   private lastPaletteSig = '';
+  /** [top, right, bottom, left] */
+  private edgeColors: EdgeColor[] = [
+    { base: [255, 122, 89], hot: [255, 168, 138] },
+    { base: [255, 165, 95], hot: [255, 200, 150] },
+    { base: [255, 209, 102], hot: [255, 224, 156] },
+    { base: [255, 145, 78], hot: [255, 186, 135] },
+  ];
+
+  private flash = [0, 0, 0, 0];
+  private history: FlashSample[] = [];
+  private surge = 0;
+  private lastFrameAt = 0;
 
   constructor(canvas: HTMLCanvasElement, shell: HTMLElement) {
     this.canvas = canvas;
@@ -182,288 +149,235 @@ export class EdgeLightRenderer {
     ctx.closePath();
   }
 
-  private _spawnRipple(now: number, strength: number, life: number, maxInset: number, delay = 0): void {
-    this.ripples.push({ born: now, delay, life, strength, maxInset });
-    if (this.ripples.length > 10) this.ripples.splice(0, this.ripples.length - 10);
+  private _applyPalette(palette: LightPalette): void {
+    const sig = `${palette.primary}|${palette.secondary}|${palette.accent || ''}`;
+    if (sig === this.lastPaletteSig) return;
+    this.lastPaletteSig = sig;
+    this.primaryRgb = hexToRgb(palette.primary);
+    this.secondaryRgb = hexToRgb(palette.secondary);
+    this.accentRgb = palette.accent ? hexToRgb(palette.accent) : null;
+
+    const p = this.primaryRgb;
+    const s = this.secondaryRgb;
+    const a = this.accentRgb;
+    const bases: Rgb[] = [
+      p,
+      a ? mixRgb(p, a, 0.62) : mixRgb(p, s, 0.4),
+      mixRgb(s, p, 0.42),
+      a ? mixRgb(a, s, 0.36) : mixRgb(p, s, 0.78),
+    ];
+    this.edgeColors = bases.map((base) => ({ base, hot: mixRgb(base, WHITE, 0.24) }));
   }
 
-  render(nowMs: number, options: LightRenderOptions): void {
-    const ctx = this.ctx;
-    const { x, y, w, h, r } = this.rect;
-    if (!ctx || w < 20 || h < 20) return;
-    const time = nowMs / 1000;
-    const { mode, style, intensity, sensitivity, features, segmentKey, palette } = options;
-    const spec = STYLE_SPECS[style] || STYLE_SPECS.led;
+  private _conicGradient(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    hot: boolean,
+  ): CanvasGradient {
+    const grad = ctx.createConicGradient(0, x + w / 2, y + h / 2);
+    const colorAt = (edge: number) => {
+      const c = this.edgeColors[edge];
+      return rgba(hot ? c.hot : c.base, 1);
+    };
+    // Angle 0 is the right edge; clockwise: right → bottom → left → top → right.
+    grad.addColorStop(0, colorAt(1));
+    grad.addColorStop(0.25, colorAt(2));
+    grad.addColorStop(0.5, colorAt(3));
+    grad.addColorStop(0.75, colorAt(0));
+    grad.addColorStop(1, colorAt(1));
+    return grad;
+  }
 
-    const paletteSig = `${palette.primary}|${palette.secondary}|${palette.accent || ''}`;
-    if (paletteSig !== this.lastPaletteSig) {
-      this.lastPaletteSig = paletteSig;
-      this.primaryRgb = hexToRgb(palette.primary);
-      this.secondaryRgb = hexToRgb(palette.secondary);
-      this.accentRgb = palette.accent ? hexToRgb(palette.accent) : null;
-    }
-
-    // Section changes release a wide, bright inward surge.
-    if (segmentKey !== this.lastSegmentKey) {
-      if (this.lastSegmentKey) {
-        this.segmentAt = nowMs;
-        this._spawnRipple(nowMs, 1.12, spec.rippleLife * 1.25, spec.rippleMax * 1.28, 0);
-        this._spawnRipple(nowMs, 0.72, spec.rippleLife * 1.1, spec.rippleMax * 1.1, 150);
-      }
-      this.lastSegmentKey = segmentKey;
-    }
-    const segAge = nowMs - this.segmentAt;
-    const segEnv = segAge >= 0 && segAge < 1500 ? Math.sin(clamp(segAge / 1500) * Math.PI) : 0;
-
-    const live = mode === 'playing' && features.active && features.source !== 'none' && !features.silent;
-    const reactive = live ? 1 : 0;
-    const sens = 0.62 + sensitivity * 0.52;
-    const bass = reactive ? clamp(features.bass * sens) : 0;
-    const mid = reactive ? clamp(features.mid * sens) : 0;
-    const high = reactive ? clamp(features.high * (0.76 + sensitivity * 0.34)) : 0;
-    const energy = reactive ? clamp(features.energy * sens) : 0;
-    const beat = reactive ? clamp(features.beat * (0.68 + sensitivity * 0.34)) : 0;
-    const breath = 0.5 + 0.5 * Math.sin(time * 0.72);
-    const calm = reactive ? 1 : 0.52;
-    const speedFactor = reactive ? 1 : 0.55;
-
-    const white: Rgb = [255, 250, 242];
-    const primary = this.primaryRgb;
-    const secondary = this.secondaryRgb;
-    const accent = this.accentRgb;
-    const accentMix = accent ? 0.08 + 0.2 * mid : 0;
-
-    const master = reactive
-      ? clamp(0.74 + 0.3 * intensity + 0.14 * energy + 0.2 * beat + 0.22 * segEnv, 0.5, 1.35)
-      : clamp(0.42 + 0.3 * intensity + 0.08 * breath, 0.32, 0.82);
-    const depthScale = spec.depth * (0.86 + 0.16 * intensity) * (reactive ? 1 + 0.36 * bass + 0.18 * beat : 1 + 0.06 * breath);
-    const ampScale = (reactive ? 0.78 + 0.5 * bass + 0.42 * beat + 0.2 * energy : 0.62 + 0.1 * breath) * (0.8 + 0.3 * intensity);
-    const bulgeScale = reactive ? 0.55 + 0.78 * bass + 0.68 * beat + 0.3 * segEnv : 0.36 + 0.16 * breath;
-
+  private _clear(ctx: CanvasRenderingContext2D): void {
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.clearRect(0, 0, this.cssW, this.cssH);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
+  }
 
-    // Soft aura hugging the window rim (outside the shell).
-    const auraGrad = ctx.createLinearGradient(x, y, x + w, y + h);
-    const auraA = mixRgb(primary, secondary, 0.35);
-    const auraB = mixRgb(secondary, accent || primary, 0.4);
-    auraGrad.addColorStop(0, rgba(auraA, 1));
-    auraGrad.addColorStop(0.5, rgba(mixRgb(primary, secondary, 0.62), 1));
-    auraGrad.addColorStop(1, rgba(auraB, 1));
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    this._roundedPath(ctx, x, y, w, h, r);
-    ctx.strokeStyle = auraGrad;
-    ctx.globalAlpha = clamp(0.09 * master + 0.05 * beat, 0, 0.22);
-    ctx.lineWidth = 20 + 10 * bass;
-    ctx.stroke();
-    ctx.globalAlpha = clamp(0.16 * master + 0.1 * beat, 0, 0.34);
-    ctx.lineWidth = 7 + 3 * bass;
-    ctx.stroke();
-    ctx.restore();
+  private _resetMotion(): void {
+    this.flash[0] = 0;
+    this.flash[1] = 0;
+    this.flash[2] = 0;
+    this.flash[3] = 0;
+    this.history = [];
+    this.surge = 0;
+    this.lastFrameAt = 0;
+  }
 
-    // Beat & ambient ripples spawn.
-    if (reactive && beat > 0.5 && nowMs - this.lastBeatRippleAt > 250) {
-      this._spawnRipple(
-        nowMs,
-        0.55 + 0.36 * beat,
-        spec.rippleLife * (0.92 + 0.16 * energy),
-        spec.rippleMax * (0.82 + 0.3 * bass),
-        0,
-      );
-      this.lastBeatRippleAt = nowMs;
-    }
-    if (nowMs - this.lastAmbientAt > 3100) {
-      if (this.lastAmbientAt > 0) {
-        this._spawnRipple(nowMs, reactive ? 0.26 : 0.22, spec.rippleLife * 1.6, spec.rippleMax * 0.72, 0);
-      }
-      this.lastAmbientAt = nowMs;
-    }
-    const maxLife = spec.rippleLife * 1.6;
-    this.ripples = this.ripples.filter((rip) => nowMs - rip.born - rip.delay < Math.max(rip.life, maxLife));
-
-    // Everything below lives inside the rounded shell.
-    ctx.save();
-    this._roundedPath(ctx, x + 0.5, y + 0.5, w - 1, h - 1, Math.max(0, r - 0.5));
-    ctx.clip();
-    ctx.globalCompositeOperation = 'lighter';
-
-    // Layered inward water bands on all four edges.
-    for (let edge = 0; edge < 4; edge++) {
-      const isHorizontal = edge < 2;
-      const isTop = edge === 0;
-      const isLeft = edge === 2;
-      const len = isHorizontal ? w : h;
-      const steps = Math.max(18, Math.min(46, Math.round(len / 20)));
-      const spin = EDGE_SPINS[edge];
-      const phaseBase = EDGE_PHASES[edge];
-
-      let fillRgb = mixRgb(primary, secondary, EDGE_TINTS[edge]);
-      if (accent && accentMix > 0) fillRgb = mixRgb(fillRgb, accent, accentMix);
-
-      for (let li = 0; li < spec.layers.length; li++) {
-        const layer = spec.layers[li];
-        const baseDepth = layer.base * depthScale;
-        const amp = layer.amp * ampScale;
-        const bulge = spec.bulge * bulgeScale * (layer.bulgeFactor ?? 1);
-        const cycles = Math.max(1.35, len / layer.lambda);
-        const layerSpeed = layer.speed * speedFactor;
-        const maxD = Math.max(4, baseDepth + amp * 1.45 + bulge + 3);
-
-        // Boundary of the water bulge, sampled along the edge.
-        const px: number[] = [];
-        const py: number[] = [];
-        for (let k = 0; k <= steps; k++) {
-          const s = k / steps;
-          const theta = s * TAU * cycles - time * layerSpeed * spin + phaseBase + layer.phase;
-          const waveA = Math.sin(theta);
-          const waveB = Math.sin(theta * 0.52 + 1.9 + phaseBase * 0.7);
-          const centerHump = Math.exp(-Math.pow((s - 0.5) / 0.27, 2));
-          const depth = Math.max(
-            3,
-            baseDepth + amp * (0.5 + 0.5 * waveA) + amp * 0.26 * waveB + bulge * centerHump,
-          );
-          if (isHorizontal) {
-            px.push(x + s * w);
-            py.push(isTop ? y + depth : y + h - depth);
-          } else {
-            px.push(isLeft ? x + depth : x + w - depth);
-            py.push(y + s * h);
-          }
-        }
-
-        // Translucent body fading toward the centre.
-        ctx.beginPath();
-        if (isHorizontal) {
-          const edgeY = isTop ? y : y + h;
-          ctx.moveTo(x, edgeY);
-          ctx.lineTo(x + w, edgeY);
-          for (let k = steps; k >= 0; k--) ctx.lineTo(px[k], py[k]);
-        } else {
-          const edgeX = isLeft ? x : x + w;
-          ctx.moveTo(edgeX, y);
-          ctx.lineTo(edgeX, y + h);
-          for (let k = steps; k >= 0; k--) ctx.lineTo(px[k], py[k]);
-        }
-        ctx.closePath();
-
-        let grad: CanvasGradient;
-        if (isTop) grad = ctx.createLinearGradient(0, y, 0, y + maxD);
-        else if (edge === 1) grad = ctx.createLinearGradient(0, y + h, 0, y + h - maxD);
-        else if (isLeft) grad = ctx.createLinearGradient(x, 0, x + maxD, 0);
-        else grad = ctx.createLinearGradient(x + w, 0, x + w - maxD, 0);
-
-        const bodyRgb = mixRgb(fillRgb, layer.crest > 0.8 ? mixRgb(primary, secondary, 0.55) : fillRgb, layer.crest > 0.8 ? 0.25 : 0);
-        const a = layer.alpha * master * calm;
-        grad.addColorStop(0, rgba(bodyRgb, clamp(a * 0.92, 0, 0.6)));
-        grad.addColorStop(0.3, rgba(bodyRgb, clamp(a * 0.58, 0, 0.46)));
-        grad.addColorStop(0.68, rgba(bodyRgb, clamp(a * 0.2, 0, 0.24)));
-        grad.addColorStop(1, rgba(bodyRgb, 0));
-        ctx.fillStyle = grad;
-        ctx.fill();
-
-        if (layer.crest <= 0) continue;
-
-        // Luminous crest line riding the leading edge of the wave.
-        ctx.beginPath();
-        for (let k = 0; k <= steps; k++) {
-          if (k === 0) ctx.moveTo(px[k], py[k]);
-          else ctx.lineTo(px[k], py[k]);
-        }
-        const crestRgb = mixRgb(
-          mixRgb(fillRgb, primary, 0.35),
-          white,
-          clamp(0.2 + 0.28 * beat + 0.12 * high + 0.1 * segEnv, 0, 0.62),
-        );
-        const crestGrad = isHorizontal
-          ? ctx.createLinearGradient(x, 0, x + w, 0)
-          : ctx.createLinearGradient(0, y, 0, y + h);
-        const flow = 0.5 + 0.5 * Math.sin(time * 0.7 + edge * 1.3 + energy * 1.4);
-        const crestRgbB = mixRgb(mixRgb(fillRgb, secondary, 1 - flow), white, 0.2 + 0.26 * beat);
-        crestGrad.addColorStop(0, rgba(crestRgb, 1));
-        crestGrad.addColorStop(0.5, rgba(crestRgbB, 1));
-        crestGrad.addColorStop(1, rgba(crestRgb, 1));
-
-        const width =
-          spec.rimWidth *
-          layer.crest *
-          (0.82 + 0.34 * intensity) *
-          (reactive ? 1 + 0.5 * beat + 0.3 * bass + 0.18 * energy : 0.9 + 0.1 * breath);
-        const crestAlpha = clamp(layer.crest * master * calm * 0.86, 0, 0.94);
-        const baseAlpha = clamp(layer.crest * master * calm * 0.72, 0, 0.88);
-
-        ctx.strokeStyle = crestGrad;
-        ctx.globalAlpha = clamp(baseAlpha * 0.16 + 0.04, 0, 0.3);
-        ctx.lineWidth = width * 5.2;
-        ctx.stroke();
-        ctx.globalAlpha = clamp(baseAlpha * 0.36, 0, 0.5);
-        ctx.lineWidth = width * 2.3;
-        ctx.stroke();
-        ctx.globalAlpha = clamp(crestAlpha, 0, 0.94);
-        ctx.lineWidth = width;
-        ctx.stroke();
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    // Rounded-rectangle ripples travelling toward the centre.
-    for (const rip of this.ripples) {
-      const local = nowMs - rip.born - rip.delay;
-      if (local < 0 || local >= rip.life) continue;
-      const u = clamp(local / rip.life, 0, 1);
-      const ease = 1 - Math.pow(1 - u, 1.9);
-      const inset = 6 + ease * rip.maxInset;
-      const attack = clamp(u / 0.18, 0, 1);
-      const fade = Math.pow(1 - u, 1.55);
-      const alpha = clamp(rip.strength * attack * fade * master * calm * 0.46, 0, 0.55);
-      if (alpha <= 0.004) continue;
-      const ringRgb = mixRgb(mixRgb(primary, secondary, 0.58), white, 0.12 + 0.12 * beat);
-      const ringW = (2.3 - 1.3 * u) * (0.85 + 0.3 * intensity);
-      this._roundedPath(
-        ctx,
-        x + inset,
-        y + inset,
-        w - inset * 2,
-        h - inset * 2,
-        Math.max(6, r - inset),
-      );
-      ctx.strokeStyle = rgba(ringRgb, 1);
-      ctx.globalAlpha = clamp(alpha * 0.18, 0, 0.22);
-      ctx.lineWidth = ringW * 6.5;
-      ctx.stroke();
-      ctx.globalAlpha = clamp(alpha * 0.34, 0, 0.36);
-      ctx.lineWidth = ringW * 2.6;
-      ctx.stroke();
-      ctx.globalAlpha = alpha;
-      ctx.lineWidth = ringW;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    }
-
-    ctx.restore();
-
-    // Crisp rim stroke on top of the shell border.
-    const rimGrad = ctx.createLinearGradient(x, y, x + w, y + h);
-    rimGrad.addColorStop(0, rgba(mixRgb(primary, secondary, 0.35), 1));
-    rimGrad.addColorStop(0.5, rgba(mixRgb(primary, secondary, 0.65), 1));
-    rimGrad.addColorStop(1, rgba(mixRgb(secondary, accent || primary, 0.4), 1));
+  /** Draws the still, dim outline used while paused or idle (no animation). */
+  private _drawHeld(
+    ctx: CanvasRenderingContext2D,
+    mode: 'idle' | 'paused',
+    spec: StyleSpec,
+    intensity: number,
+  ): void {
+    const { x, y, w, h, r } = this.rect;
+    const level = (mode === 'paused' ? spec.held : spec.held * 0.6) * (0.72 + 0.28 * intensity);
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     this._roundedPath(ctx, x + 0.75, y + 0.75, w - 1.5, h - 1.5, Math.max(0, r - 0.75));
-    ctx.strokeStyle = rimGrad;
-    ctx.globalAlpha = clamp(0.34 * master + 0.2 * beat + 0.14 * segEnv, 0, 0.82);
-    ctx.lineWidth = 1.35 + 0.5 * beat + 0.25 * intensity;
+    ctx.strokeStyle = this._conicGradient(ctx, x, y, w, h, false);
+    ctx.globalAlpha = clamp(level * 0.16, 0, 0.12);
+    ctx.lineWidth = 16 * spec.glow;
+    ctx.stroke();
+    ctx.globalAlpha = clamp(level * 0.3, 0, 0.18);
+    ctx.lineWidth = 6 * spec.glow;
+    ctx.stroke();
+    ctx.globalAlpha = clamp(level, 0, 0.4);
+    ctx.lineWidth = spec.coreWidth * (0.72 + 0.28 * intensity);
     ctx.stroke();
     ctx.restore();
+  }
 
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = 1;
+  private _drawPlaying(
+    ctx: CanvasRenderingContext2D,
+    spec: StyleSpec,
+    intensity: number,
+    energy: number,
+    bass: number,
+  ): void {
+    const { x, y, w, h, r } = this.rect;
+    const f0 = clamp(this.flash[0], 0, 1.15);
+    const f1 = clamp(this.flash[1], 0, 1.15);
+    const f2 = clamp(this.flash[2], 0, 1.15);
+    const f3 = clamp(this.flash[3], 0, 1.15);
+    const avg = (f0 + f1 + f2 + f3) / 4;
+    const peak = Math.max(f0, f1, f2, f3);
+    const level = 0.62 + 0.38 * intensity;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Resting coloured outline + halo, matching the soft glow of the reference cards.
+    const inset = 0.75;
+    this._roundedPath(ctx, x + inset, y + inset, w - inset * 2, h - inset * 2, Math.max(0, r - inset));
+    ctx.strokeStyle = this._conicGradient(ctx, x, y, w, h, false);
+    const baseGlow: Array<[number, number]> = [
+      [3.2 + 2.0 * avg + 1.6 * bass, 0.16 + 0.3 * avg + 0.05 * energy],
+      [6.5 + 4.2 * avg + 2.4 * bass, 0.08 + 0.18 * avg + 0.03 * energy],
+      [11 + 7.0 * avg + 3.0 * bass, 0.04 + 0.11 * avg],
+      [17 + 9.0 * avg + 4.0 * bass, 0.02 + 0.06 * avg],
+    ];
+    for (const [width, alpha] of baseGlow) {
+      ctx.globalAlpha = clamp(alpha * spec.glow * level, 0, 0.55);
+      ctx.lineWidth = width * spec.glow;
+      ctx.stroke();
+    }
+    ctx.globalAlpha = clamp(spec.rest * level + 0.09 * energy + 0.34 * peak, 0, 0.9);
+    ctx.lineWidth = spec.coreWidth * (0.8 + 0.24 * intensity) * (1 + 0.18 * peak);
+    ctx.stroke();
+
+    // Hot core appears only while a flash is in progress.
+    if (peak > 0.03) {
+      ctx.strokeStyle = this._conicGradient(ctx, x, y, w, h, true);
+      ctx.globalAlpha = clamp(peak * (0.1 + 0.24 * spec.hot), 0, 0.66);
+      ctx.lineWidth = spec.coreWidth * (0.52 + 0.28 * peak);
+      ctx.stroke();
+    }
+
+    // Per-edge straight flashes: each side uses its own accent and flashes slightly staggered,
+    // echoing the four separately coloured cards in the reference.
+    const edges: Array<{ f: number; color: Rgb; x1: number; y1: number; x2: number; y2: number }> = [
+      { f: f0, color: this.edgeColors[0].base, x1: x + r, y1: y + inset, x2: x + w - r, y2: y + inset },
+      { f: f1, color: this.edgeColors[1].base, x1: x + w - inset, y1: y + r, x2: x + w - inset, y2: y + h - r },
+      { f: f2, color: this.edgeColors[2].base, x1: x + w - r, y1: y + h - inset, x2: x + r, y2: y + h - inset },
+      { f: f3, color: this.edgeColors[3].base, x1: x + inset, y1: y + h - r, x2: x + inset, y2: y + r },
+    ];
+
+    for (const edge of edges) {
+      if (edge.f <= 0.02) continue;
+      const coreColor = mixRgb(edge.color, WHITE, clamp(0.06 + 0.26 * edge.f, 0, 0.34));
+      ctx.beginPath();
+      ctx.moveTo(edge.x1, edge.y1);
+      ctx.lineTo(edge.x2, edge.y2);
+      ctx.strokeStyle = rgba(edge.color, 1);
+
+      const edgeGlow: Array<[number, number]> = [
+        [3.0 + 2.2 * edge.f, 0.15 + 0.32 * edge.f],
+        [6.0 + 4.4 * edge.f, 0.08 + 0.2 * edge.f],
+        [10.5 + 7.0 * edge.f, 0.04 + 0.12 * edge.f],
+        [16 + 9.0 * edge.f, 0.02 + 0.06 * edge.f],
+      ];
+      for (const [width, alpha] of edgeGlow) {
+        ctx.globalAlpha = clamp(alpha * spec.glow * level, 0, 0.55);
+        ctx.lineWidth = width * spec.glow;
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = rgba(coreColor, 1);
+      ctx.globalAlpha = clamp(edge.f * 0.92, 0, 0.96);
+      ctx.lineWidth = spec.coreWidth * (0.9 + 0.36 * edge.f) * (0.86 + 0.24 * intensity);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  render(nowMs: number, options: LightRenderOptions): void {
+    const ctx = this.ctx;
+    const { w, h } = this.rect;
+    if (!ctx || w < 20 || h < 20) return;
+    const { mode, style, intensity, sensitivity, features, segmentKey, palette } = options;
+    const spec = STYLE_SPECS[style] || STYLE_SPECS.led;
+
+    this._applyPalette(palette);
+    this._clear(ctx);
+
+    const playing =
+      mode === 'playing' && features.active && features.source !== 'none' && !features.silent;
+
+    if (segmentKey !== this.lastSegmentKey) {
+      if (playing && this.lastSegmentKey) this.surge = Math.max(this.surge, 0.92);
+      this.lastSegmentKey = segmentKey;
+    }
+
+    // Paused, idle and silent moments are completely still: no flowing waves,
+    // no ambient ripples, no ticking pulses — the border simply holds its outline.
+    if (!playing) {
+      this._resetMotion();
+      this._drawHeld(ctx, mode === 'paused' ? 'paused' : 'idle', spec, intensity);
+      return;
+    }
+
+    const dt = this.lastFrameAt ? clamp((nowMs - this.lastFrameAt) / 1000, 0.004, 0.06) : 1 / 60;
+    this.lastFrameAt = nowMs;
+
+    const sens = 0.68 + sensitivity * 0.5;
+    const drive = clamp(features.beat * sens, 0, 1.2);
+    const energy = clamp(features.energy * (0.5 + sensitivity * 0.45), 0, 1);
+    const bass = clamp(features.bass * sens, 0, 1);
+
+    this.history.push({ t: nowMs, v: drive });
+    while (this.history.length && nowMs - this.history[0].t > 700) this.history.shift();
+
+    if (this.surge > 0) {
+      this.surge *= Math.exp(-dt / 0.5);
+      if (this.surge < 0.002) this.surge = 0;
+    }
+
+    const decaySec = spec.decay / 1000;
+    for (let i = 0; i < 4; i++) {
+      const target = nowMs - i * spec.stagger;
+      let sample = 0;
+      for (let k = this.history.length - 1; k >= 0; k--) {
+        if (this.history[k].t <= target) {
+          sample = this.history[k].v;
+          break;
+        }
+      }
+      const held = this.flash[i] * Math.exp(-dt / decaySec);
+      this.flash[i] = clamp(Math.max(sample + this.surge, held), 0, 1.15);
+    }
+
+    this._drawPlaying(ctx, spec, intensity, energy, bass);
   }
 
   destroy(): void {
     this.ctx = null;
-    this.ripples = [];
+    this._resetMotion();
   }
 }
